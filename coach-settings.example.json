@@ -1,0 +1,7 @@
+{
+  "model": null,
+  "reasoning_effort": null,
+  "fast_mode": false,
+  "learning_timeout_seconds": 600,
+  "answer_timeout_seconds": 180
+}
