@@ -177,18 +177,25 @@ fn changed_candidate_identity_is_rejected_instead_of_sent_as_a_stale_choice() {
 fn card_definition_aliases_do_not_read_any_duel_zones() {
     let memory = MockMemory::default();
     let table = 0x6000_0000;
-    memory.u32(DUEL + crate::profile::DUEL_CARD_COUNT, 2);
+    memory.u32(DUEL + crate::profile::DUEL_CARD_COUNT, 4);
     memory.pointer(DUEL + crate::profile::DUEL_CARD_TABLE, table);
-    let bytes: Vec<u8> = [20570i16, 17767, 1, 20568, 16493, 1]
-        .into_iter()
-        .flat_map(i16::to_le_bytes)
-        .collect();
+    // Two artwork rows, then two separate cards whose names are treated as
+    // another card's (kinds 0x100 and 0, as for "Dark Magician" and "Umi").
+    let bytes: Vec<u8> = [
+        20570i16, 17767, 1, 20568, 16493, 5, 21610, 4041, 0x100, 5387, 4340, 0,
+    ]
+    .into_iter()
+    .flat_map(i16::to_le_bytes)
+    .collect();
     memory.put(table, &bytes);
     memory.forbid(STATE, 0x1000_0000);
     let reader = memory.reader();
     let aliases = reader.card_aliases().unwrap();
-    assert_eq!(aliases.get(&20570), Some(&17767));
-    assert_eq!(aliases.get(&20568), Some(&16493));
+    assert_eq!(
+        aliases,
+        BTreeMap::from([(20570, 17767), (20568, 16493)]),
+        "same-name links keep their own card text"
+    );
 }
 
 #[test]
@@ -970,5 +977,17 @@ fn live_attach_verifies_the_running_build() {
             snapshot.opponent.life_points,
             snapshot.my_hand.len()
         );
+    }
+    if let Ok(deck) = reader.initial_deck() {
+        for (zone, entries) in [("main", &deck.main), ("extra", &deck.extra)] {
+            let listed: Vec<String> = entries
+                .iter()
+                .map(|entry| match aliases.get(&entry.cid) {
+                    Some(base) => format!("{}->{}x{}", entry.cid, base, entry.count),
+                    None => format!("{}x{}", entry.cid, entry.count),
+                })
+                .collect();
+            println!("initial {zone}: {}", listed.join(" "));
+        }
     }
 }

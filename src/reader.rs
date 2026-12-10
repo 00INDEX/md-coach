@@ -71,8 +71,15 @@ impl<M: ReadMemory> DuelReader<M> {
         })
     }
 
-    /// Public card-definition aliases. This reads no hand, deck, field, or hidden identity records.
-    /// Use these to resolve input CIDs from the retained initial deck configuration.
+    /// Alternate-artwork aliases from the public card-definition table. This
+    /// reads no hand, deck, field, or hidden identity records. Use these to
+    /// resolve input CIDs from the retained initial deck configuration.
+    ///
+    /// Each 6-byte row is (input CID, original CID, kind). As in duel.dll's
+    /// `DLL_CardGetAlterID`, a kind of 1..=0xFF is an artwork index; 0 and
+    /// 0x100 link a separate card whose name is treated as the original's
+    /// (e.g. a fusion that is always "Dark Magician"). Those cards keep their
+    /// own text, so only artwork rows become aliases.
     pub fn card_aliases(&self) -> Result<BTreeMap<u16, u16>> {
         let mut reads = ReadSet::new(&self.memory);
         self.profile.check(&mut reads)?;
@@ -86,7 +93,8 @@ impl<M: ReadMemory> DuelReader<M> {
         for row in rows.chunks_exact(6) {
             let input = i16::from_le_bytes([row[0], row[1]]);
             let original = i16::from_le_bytes([row[2], row[3]]);
-            if input <= 0 || original <= 0 {
+            let artwork = u16::from_le_bytes([row[4], row[5]]);
+            if input <= 0 || original <= 0 || !(1..=0xFF).contains(&artwork) {
                 continue;
             }
             if let Some(previous) = aliases.insert(input as u16, original as u16) {
