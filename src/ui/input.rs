@@ -13,9 +13,9 @@ pub(super) fn take_send_key(ctx: &egui::Context, editor: egui::Id, allowed: bool
             if let Event::Ime(event) = event {
                 changed = true;
                 match event {
-                    ImeEvent::Preedit(text) => composing = !text.is_empty(),
-                    ImeEvent::Commit(_) | ImeEvent::Disabled => composing = false,
-                    ImeEvent::Enabled => {}
+                    ImeEvent::Preedit { text, .. } => composing = !text.is_empty(),
+                    ImeEvent::Commit(_) => composing = false,
+                    _ => {}
                 }
             }
         }
@@ -69,29 +69,35 @@ mod tests {
             },
         );
         let mut send = false;
-        let _ = ctx.run(
+        ctx.run_ui(
             egui::RawInput {
                 events,
                 ..Default::default()
             },
-            |ctx| {
+            |root| {
+                let ctx = &root.ctx().clone();
                 ctx.memory_mut(|memory| memory.request_focus(id));
                 send = take_send_key(ctx, id, true);
             },
-        );
+        )
+        .textures_delta
+        .clear();
         send
     }
 
     #[test]
     fn enter_sends_shift_enter_and_ime_confirmation_do_not() {
         let ctx = egui::Context::default();
-        let id = egui::Id::new("draft");
+        let id = egui::Id::unique("draft");
         assert!(frame(&ctx, id, vec![key(false)]));
         assert!(!frame(&ctx, id, vec![key(true)]));
         assert!(!frame(
             &ctx,
             id,
-            vec![Event::Ime(ImeEvent::Preedit("ka".into()))]
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "ka".into(),
+                active_range_chars: None,
+            })]
         ));
         assert!(!frame(&ctx, id, vec![key(false)]));
         assert!(!frame(

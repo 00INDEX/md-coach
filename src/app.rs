@@ -1,9 +1,11 @@
 use crate::catalog::CardCatalog;
 use crate::coach::{
-    codex::provider::CodexProvider,
+    codex::{provider::CodexProvider, CustomProvider},
     controller::{Command, Controller, ControllerOptions, GenerationPhase, Stage},
+    endpoint::Endpoint,
+    openai::{OpenAiProvider, WireApi},
     platform::{self, TrayEvent},
-    preferences::{self, AppSettings},
+    preferences::{self, AppSettings, ResolvedService, ServiceKind},
     provider::{AgentProvider, ModelOption},
 };
 use eframe::egui;
@@ -122,16 +124,29 @@ struct CoachApp {
     rich_text: ui::rich_text::Renderer,
 }
 
+/// The large model's service and, when configured, the small model's own.
+struct ModelServices {
+    provider: Arc<dyn AgentProvider>,
+    models: Vec<ModelOption>,
+    fast_provider: Option<Arc<dyn AgentProvider>>,
+    fast_models: Vec<ModelOption>,
+}
+
 impl CoachApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         options: Options,
         catalog: CardCatalog,
         mut settings: AppSettings,
-        models: Vec<ModelOption>,
+        services: ModelServices,
         mut catalog_error: Option<String>,
-        provider: Arc<dyn AgentProvider>,
     ) -> Result<Self, String> {
+        let ModelServices {
+            provider,
+            models,
+            fast_provider,
+            fast_models,
+        } = services;
         configure_ui(&cc.egui_ctx);
         let rich_text = ui::rich_text::Renderer::new(&cc.egui_ctx, catalog.clone())?;
         settings.agent.model = options.model.clone().or(settings.agent.model);
@@ -144,6 +159,7 @@ impl CoachApp {
         let mut settings_ui =
             ui::SettingsUi::new(settings.agent.clone(), models.clone(), catalog_error);
         settings_ui.open = options.show_settings;
+        settings_ui.fast_models = fast_models.clone();
         let window_registered = register_window(cc);
         let (tray_tx, tray_events) = mpsc::channel();
         let tray = platform::spawn_tray(tray_tx)?;
@@ -160,6 +176,12 @@ impl CoachApp {
                 models,
                 learning_timeout_seconds: settings.learning_timeout_seconds.clamp(30, 1800),
                 answer_timeout_seconds: settings.answer_timeout_seconds.clamp(30, 600),
+                quick_reasoning_effort: settings.quick_reasoning_effort.clone(),
+                auto_quick_answer: settings.auto_quick_answer,
+                guide_max_steps: settings.guide_max_steps,
+                fast_provider,
+                fast_model: settings.fast_model.clone(),
+                fast_models: fast_models.clone(),
             },
             catalog,
             wake,
@@ -260,7 +282,8 @@ impl eframe::App for CoachApp {
         false // Persist native geometry only, not chat/editor/popup state.
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         self.frames += 1;
         if !self.window_registered {
             self.window_registered = register_window(frame);
@@ -350,7 +373,7 @@ impl eframe::App for CoachApp {
             || self.submission_pending.is_some();
         let ready = view.has_memory && !busy;
         let action = ui::draw(
-            ctx,
+            root,
             &view,
             &mut self.input,
             busy,
@@ -374,6 +397,19 @@ impl eframe::App for CoachApp {
                     .controller
                     .commands
                     .send(Command::Configure(preferences))
+                    .is_err()
+                {
+                    self.settings_ui.delivery_failed();
+                }
+            }
+            ui::Action::SetStep(step) => {
+                let _ = self.controller.commands.send(Command::SetStep(step));
+            }
+            ui::Action::Setting(change) => {
+                if self
+                    .controller
+                    .commands
+                    .send(Command::Setting(change))
                     .is_err()
                 {
                     self.settings_ui.delivery_failed();
@@ -488,8 +524,45 @@ impl Drop for Instance {
     }
 }
 
+/// Build a configured model service. `model` is the default model of an
+/// OpenAI-compatible service; Codex picks models per request.
+fn build_service(
+    codex: &Path,
+    service: &ResolvedService,
+    model: Option<String>,
+) -> Result<Arc<dyn AgentProvider>, &'static str> {
+    let endpoint = service
+        .endpoint
+        .as_ref()
+        .map(|endpoint| {
+            Endpoint::new(
+                &endpoint.base_url,
+                endpoint.key.clone(),
+                endpoint
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )
+        })
+        .transpose()?;
+    Ok(match service.kind {
+        ServiceKind::Codex => Arc::new(
+            CodexProvider::new(codex.to_owned())
+                .with_custom_provider(endpoint.map(CustomProvider::new)),
+        ),
+        ServiceKind::OpenAi => Arc::new(
+            OpenAiProvider::from_endpoint(
+                endpoint.ok_or("OpenAI 兼容服务需要填写 base_url。")?,
+                model,
+            )?
+            .with_wire(WireApi::parse(service.api.as_deref())?)
+            .with_extra_body(service.extra_body.as_ref())?,
+        ),
+    })
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let options = Options::parse().map_err(std::io::Error::other)?;
+    let mut options = Options::parse().map_err(std::io::Error::other)?;
     if let Some(control) = options.control {
         platform::send_control(&instance_key(&options.root), control);
         return Ok(());
@@ -506,10 +579,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     diagnostics::install(&options.root);
     let settings = preferences::load(options.root.join("coach-settings.json"))?;
-    let provider: Arc<dyn AgentProvider> = Arc::new(CodexProvider::new(options.codex.clone()));
+    let main = settings.main_service();
+    if main.kind == ServiceKind::OpenAi {
+        // The launcher's `--model` fallback is Codex's default model name and
+        // means nothing to another service.
+        options.model = None;
+    }
+    let provider = build_service(&options.codex, &main, settings.agent.model.clone())
+        .map_err(std::io::Error::other)?;
     let (models, catalog_error) = match provider.available_models() {
         Ok(models) => (models, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    // The small model may live on a different service than the large one,
+    // typically a local server next to a hosted large model.
+    let fast_provider = settings
+        .fast_service()
+        .map(|fast| build_service(&options.codex, &fast, settings.fast_model.clone()))
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let fast_models = match &fast_provider {
+        Some(provider) => provider.available_models().unwrap_or_default(),
+        None => models.clone(),
     };
     let catalog = CardCatalog::load(options.root.join("data/cards.json"))?;
     let native = eframe::NativeOptions {
@@ -536,9 +627,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     options,
                     catalog,
                     settings,
-                    models,
+                    ModelServices {
+                        provider,
+                        models,
+                        fast_provider,
+                        fast_models,
+                    },
                     catalog_error,
-                    provider,
                 )
                 .map_err(std::io::Error::other)?,
             ))

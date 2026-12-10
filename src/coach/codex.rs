@@ -20,7 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const VERIFIED_VERSIONS: &[&str] = &["codex-cli 0.153.4", "codex-cli 0.154.0-alpha.6.2"];
+const VERIFIED_VERSIONS: &[&str] = &[
+    "codex-cli 0.153.4",
+    "codex-cli 0.154.0-alpha.6.2",
+    // Checked against 0.154.0-alpha.6.2: app-server requests and responses
+    // used here are unchanged (only optional fields were added), every
+    // disabled feature still exists, and bundled models use only the tool
+    // modes merge_model_catalogs accepts.
+    "codex-cli 0.167.0-alpha.3.2",
+];
 
 fn verified_client_version(output: &str) -> Option<&str> {
     let version = output.trim();
@@ -81,6 +89,83 @@ pub struct CodexOptions {
     pub web_search: bool,
     pub notebook: Option<std::sync::Arc<super::notebook::Notebook>>,
     pub state_snapshot: Option<super::state_context::StateSnapshot>,
+    /// A model service to use instead of the ChatGPT login.
+    pub custom_provider: Option<std::sync::Arc<CustomProvider>>,
+}
+
+/// The id under which a custom model service is defined for the Codex child.
+const CUSTOM_PROVIDER_ID: &str = "md_coach_gateway";
+const CUSTOM_KEY_ENV: &str = "MD_COACH_PROVIDER_KEY";
+const CUSTOM_HEADER_ENV: &str = "MD_COACH_PROVIDER_HEADER_";
+/// A model service that Codex reaches instead of the ChatGPT login, such as a
+/// gateway speaking the Responses API. Only the address goes into Codex's
+/// configuration; the key and header values reach the Codex child solely
+/// through its environment (`env_key`, `env_http_headers`), so they are never
+/// written to disk or shown on a command line.
+#[derive(Debug)]
+pub struct CustomProvider {
+    endpoint: super::endpoint::Endpoint,
+}
+
+impl CustomProvider {
+    pub fn new(endpoint: super::endpoint::Endpoint) -> Self {
+        Self { endpoint }
+    }
+
+    /// `-c` overrides that define the service, without any secret.
+    fn config_overrides(&self) -> Result<Vec<String>, String> {
+        let quote = |text: &str| {
+            serde_json::to_string(text).map_err(|_| "无法编码自定义渠道配置。".to_owned())
+        };
+        let prefix = format!("model_providers.{CUSTOM_PROVIDER_ID}");
+        let mut settings = vec![
+            format!("{prefix}.name={}", quote("md-coach gateway")?),
+            format!("{prefix}.base_url={}", quote(self.endpoint.base_url())?),
+            format!("{prefix}.wire_api=\"responses\""),
+            format!("{prefix}.requires_openai_auth=false"),
+        ];
+        if self.endpoint.api_key().is_some() {
+            settings.push(format!("{prefix}.env_key={}", quote(CUSTOM_KEY_ENV)?));
+        }
+        if !self.endpoint.headers().is_empty() {
+            let mut table = Vec::new();
+            for (index, (name, _)) in self.endpoint.headers().iter().enumerate() {
+                table.push(format!(
+                    "{} = {}",
+                    quote(name)?,
+                    quote(&format!("{CUSTOM_HEADER_ENV}{index}"))?
+                ));
+            }
+            settings.push(format!(
+                "{prefix}.env_http_headers={{ {} }}",
+                table.join(", ")
+            ));
+        }
+        Ok(settings)
+    }
+
+    /// Variables carrying the secrets, added only to the Codex child.
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut variables = Vec::new();
+        if let Some(key) = self.endpoint.api_key() {
+            variables.push((CUSTOM_KEY_ENV.into(), key.into()));
+        }
+        for (index, (_, value)) in self.endpoint.headers().iter().enumerate() {
+            variables.push((format!("{CUSTOM_HEADER_ENV}{index}").into(), value.into()));
+        }
+        variables
+    }
+
+    /// Every secret value, for disk audits and error redaction.
+    fn secrets(&self) -> Vec<&[u8]> {
+        self.endpoint.secrets()
+    }
+
+    /// Distinguishes services and credentials without revealing them, so a
+    /// duel's context is never handed to a different service or key.
+    fn identity(&self) -> String {
+        format!("custom:{}", self.endpoint.identity())
+    }
 }
 
 /// Read bundled metadata under the same Windows Job restriction as a run, then
@@ -244,7 +329,7 @@ fn prepare_catalog(
     )?;
     let catalog_bytes =
         serde_json::to_vec(&catalog).map_err(|_| "无法编码本地模型目录。".to_owned())?;
-    let direct_catalog = direct_model_catalog(&catalog_bytes)?;
+    let direct_catalog = direct_model_catalog(&catalog_bytes, options.custom_provider.is_some())?;
     if scratch.owns_model_catalog {
         // This exact file was created by this handle, and the previous server
         // has exited before the serialized conversation can start another turn.
@@ -255,6 +340,58 @@ fn prepare_catalog(
     scratch.write_model_catalog(&direct_catalog)
 }
 
+/// Identity of one installed CLI build: a Codex update replaces the file and
+/// therefore changes this key, which discards the cached probe results.
+#[derive(Clone, PartialEq, Eq)]
+struct ExecutableIdentity {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+impl ExecutableIdentity {
+    fn of(executable: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(executable).ok()?;
+        Some(Self {
+            path: executable.to_owned(),
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        })
+    }
+}
+
+/// The verified client version and bundled model metadata of one CLI build.
+/// Both come from child processes whose output is fixed for that build, so
+/// only the first request after a start or a Codex update has to launch them.
+#[derive(Default)]
+struct ProbeCache(std::sync::Mutex<Option<(ExecutableIdentity, String, Value)>>);
+
+impl ProbeCache {
+    fn get_or_probe(
+        &self,
+        identity: Option<ExecutableIdentity>,
+        probe: impl FnOnce() -> Result<(String, Value), String>,
+    ) -> Result<(String, Value), String> {
+        if let Some(identity) = &identity {
+            let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached, version, bundled)) = slot.as_ref() {
+                if cached == identity {
+                    return Ok((version.clone(), bundled.clone()));
+                }
+            }
+        }
+        // Failures are never cached: the next request probes again.
+        let (version, bundled) = probe()?;
+        if let Some(identity) = identity {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((identity, version.clone(), bundled.clone()));
+        }
+        Ok((version, bundled))
+    }
+}
+
+static PROBES: std::sync::LazyLock<ProbeCache> = std::sync::LazyLock::new(ProbeCache::default);
+
 fn local_model_catalog(
     executable: &Path,
     cwd: &Path,
@@ -262,6 +399,22 @@ fn local_model_catalog(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    let (client_version, bundled) = PROBES
+        .get_or_probe(ExecutableIdentity::of(executable), || {
+            probe_bundled_catalog(executable, cwd, environment, deadline, cancel)
+        })?;
+    // The user's models_cache.json can change while the assistant runs; it is a
+    // small local file, so it is read for every request and never cached here.
+    merge_model_catalogs(bundled, cached_model_catalog(&client_version))
+}
+
+fn probe_bundled_catalog(
+    executable: &Path,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(String, Value), String> {
     let mut version_bytes = Vec::new();
     execute(
         executable,
@@ -282,7 +435,7 @@ fn local_model_catalog(
     let version =
         std::str::from_utf8(&version_bytes).map_err(|_| "Codex 版本检查输出无效。".to_owned())?;
     let client_version = verified_client_version(version).ok_or_else(|| {
-        "当前 Codex CLI 版本尚未验证隔离配置；支持 0.153.4 或 0.154.0-alpha.6.2，未启动模型分析。".to_owned()
+        "当前 Codex CLI 版本尚未验证隔离配置；支持 0.153.4、0.154.0-alpha.6.2 或 0.167.0-alpha.3.2，未启动模型分析。".to_owned()
     })?;
     let mut bundled = Vec::new();
     // --bundled explicitly skips remote refresh. Do not replace this with plain
@@ -305,7 +458,7 @@ fn local_model_catalog(
     )?;
     let bundled: Value =
         serde_json::from_slice(&bundled).map_err(|_| "Codex 内置模型目录格式无效。".to_owned())?;
-    merge_model_catalogs(bundled, cached_model_catalog(client_version))
+    Ok((client_version.to_owned(), bundled))
 }
 
 fn cached_model_catalog(client_version: &str) -> Option<Value> {
@@ -590,7 +743,10 @@ fn build_args(options: &CodexOptions, cwd: &Path) -> Result<Vec<OsString>, Strin
     Ok(args)
 }
 
-fn direct_model_catalog(bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// `custom_service` also turns off the lite Responses format, in which the
+/// OpenAI backend adds hosted tools such as web search itself; a custom
+/// service only receives the tools that Codex lists in the request.
+fn direct_model_catalog(bytes: &[u8], custom_service: bool) -> Result<Vec<u8>, String> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err("Codex 内置模型目录超过大小限制。".into());
     }
@@ -622,7 +778,8 @@ fn direct_model_catalog(bytes: &[u8]) -> Result<Vec<u8>, String> {
         {
             return Err("Codex 内置模型包含未验证的工具模式。".into());
         }
-        // Change only these four tool-capability fields. Model IDs, base
+        // Change only these four tool-capability fields (plus the request format
+        // for a custom service, below). Model IDs, base
         // instructions, reasoning defaults and every other field stay intact.
         model.insert("tool_mode".into(), Value::Null);
         model.insert("node_repl_disabled".into(), Value::Bool(true));
@@ -631,6 +788,9 @@ fn direct_model_catalog(bytes: &[u8]) -> Result<Vec<u8>, String> {
             "experimental_supported_tools".into(),
             Value::Array(Vec::new()),
         );
+        if custom_service && model.contains_key("use_responses_lite") {
+            model.insert("use_responses_lite".into(), Value::Bool(false));
+        }
     }
     serde_json::to_vec(&catalog).map_err(|_| "无法生成本次受限模型目录。".to_owned())
 }
@@ -2043,6 +2203,7 @@ mod tests {
 
     fn options() -> CodexOptions {
         CodexOptions {
+            custom_provider: None,
             executable: PathBuf::from("codex.exe"),
             model: None,
             reasoning_effort: None,
@@ -2135,6 +2296,41 @@ mod tests {
             .any(|arg| arg.to_string_lossy().starts_with("model_reasoning_effort=")));
         options.reasoning_effort = Some("high\" -c unsafe=true".into());
         assert!(build_args(&options, Path::new("scratch")).is_err());
+    }
+
+    #[test]
+    fn build_probes_run_once_per_executable_identity_and_failures_are_not_cached() {
+        let cache = ProbeCache::default();
+        let identity = |len| {
+            Some(ExecutableIdentity {
+                path: PathBuf::from("codex.exe"),
+                modified: None,
+                len,
+            })
+        };
+        let mut runs = 0;
+        let mut probe = |cache: &ProbeCache, id, result: Result<&str, &str>| {
+            cache.get_or_probe(id, || {
+                runs += 1;
+                result
+                    .map(|version| (version.to_owned(), serde_json::json!({"models":[version]})))
+                    .map_err(str::to_owned)
+            })
+        };
+        assert!(probe(&cache, identity(1), Err("暂时失败")).is_err());
+        assert_eq!(probe(&cache, identity(1), Ok("a")).unwrap().0, "a");
+        assert_eq!(probe(&cache, identity(1), Ok("ignored")).unwrap().0, "a");
+        // An updated executable is probed again and replaces the old entry.
+        let updated = probe(&cache, identity(2), Ok("b")).unwrap();
+        assert_eq!(
+            (updated.0.as_str(), &updated.1["models"][0]),
+            ("b", &serde_json::json!("b"))
+        );
+        assert_eq!(probe(&cache, identity(1), Ok("c")).unwrap().0, "c");
+        // An unreadable executable has no identity and is never cached.
+        assert_eq!(probe(&cache, None, Ok("d")).unwrap().0, "d");
+        assert_eq!(probe(&cache, identity(1), Ok("e")).unwrap().0, "c");
+        assert_eq!(runs, 5);
     }
 
     fn selection_fixture() -> Value {
@@ -2230,7 +2426,7 @@ mod tests {
 
     #[test]
     fn verified_versions_require_exact_builds_and_matching_model_cache() {
-        for version in ["0.153.4", "0.154.0-alpha.6.2"] {
+        for version in ["0.153.4", "0.154.0-alpha.6.2", "0.167.0-alpha.3.2"] {
             assert_eq!(
                 verified_client_version(&format!("codex-cli {version}\r\n")),
                 Some(version)
@@ -2248,6 +2444,8 @@ mod tests {
             "codex-cli 0.154.0",
             "codex-cli 0.154.0-alpha.6.3",
             "codex-cli 0.154.0-alpha.6.2-modified",
+            "codex-cli 0.167.0",
+            "codex-cli 0.166.0",
             "codex-cli 0.153.4\nextra",
             "",
         ] {
@@ -2265,7 +2463,7 @@ mod tests {
             {"slug":"gpt-5.5","base_instructions":"legacy instructions","default_reasoning_level":"low"}
         ]});
         let modified: Value = serde_json::from_slice(
-            &direct_model_catalog(&serde_json::to_vec(&original).unwrap()).unwrap(),
+            &direct_model_catalog(&serde_json::to_vec(&original).unwrap(), false).unwrap(),
         )
         .unwrap();
         let mut expected = original.clone();
@@ -2277,6 +2475,18 @@ mod tests {
         }
         assert_eq!(modified, expected);
         assert_eq!(modified["models"][0]["slug"], "gpt-6-astra");
+        // A custom service gets the full request format, so hosted tools such
+        // as web search are listed by Codex instead of added by OpenAI.
+        let mut lite = original.clone();
+        lite["models"][0]["use_responses_lite"] = Value::Bool(true);
+        let bytes = serde_json::to_vec(&lite).unwrap();
+        let official: Value =
+            serde_json::from_slice(&direct_model_catalog(&bytes, false).unwrap()).unwrap();
+        assert_eq!(official["models"][0]["use_responses_lite"], true);
+        let custom: Value =
+            serde_json::from_slice(&direct_model_catalog(&bytes, true).unwrap()).unwrap();
+        assert_eq!(custom["models"][0]["use_responses_lite"], false);
+        assert!(custom["models"][1].get("use_responses_lite").is_none());
     }
 
     #[test]
@@ -2295,14 +2505,18 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--model"));
     }
 
+    fn direct_model_catalog_test(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        direct_model_catalog(bytes, false)
+    }
+
     #[test]
     fn malformed_or_unrecognized_model_metadata_fails_closed() {
-        assert!(direct_model_catalog(br#"{"models":[]}"#).is_err());
-        assert!(
-            direct_model_catalog(br#"{"models":[{"slug":"x","tool_mode":"future_mode"}]}"#)
-                .is_err()
-        );
-        assert!(direct_model_catalog(br#"{"models":[{"slug":"x"},{"slug":"x"}]}"#).is_err());
+        assert!(direct_model_catalog_test(br#"{"models":[]}"#).is_err());
+        assert!(direct_model_catalog_test(
+            br#"{"models":[{"slug":"x","tool_mode":"future_mode"}]}"#
+        )
+        .is_err());
+        assert!(direct_model_catalog_test(br#"{"models":[{"slug":"x"},{"slug":"x"}]}"#).is_err());
     }
 
     #[test]

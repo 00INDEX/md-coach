@@ -9,6 +9,9 @@ use std::sync::Arc;
 pub struct StateSnapshot {
     pub revision: u64,
     pub value: Arc<Value>,
+    /// Deck list and notes of this request, for recovery when a turn omitted
+    /// them as unchanged. Top-level fields are merged into the tool result.
+    pub reference: Option<Arc<Value>>,
 }
 
 impl std::fmt::Debug for StateSnapshot {
@@ -24,7 +27,18 @@ impl StateSnapshot {
         if !arguments.as_object().is_some_and(|args| args.is_empty()) {
             return Err("场面读取工具不接受参数");
         }
-        let result = json!({"revision":self.revision,"current_state":self.value.as_ref()});
+        let mut result = json!({"revision":self.revision,"current_state":self.value.as_ref()});
+        for (key, value) in self
+            .reference
+            .as_deref()
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if !matches!(key.as_str(), "revision" | "current_state") {
+                result[key] = value.clone();
+            }
+        }
         if result.to_string().len() > 512 * 1024 {
             return Err("完整场面超过工具响应大小限制");
         }
@@ -35,7 +49,7 @@ impl StateSnapshot {
 pub fn tool_definition() -> super::notebook::ToolDefinition {
     super::notebook::ToolDefinition {
         name: "duel_state_read",
-        description: "Recover this request's complete, privacy-filtered duel snapshot and revision if the delta's base revision is missing, compacted or unclear. Omitted delta fields are unchanged, not missing. Before asking the user to resend omitted information, recover the base here. Adopt the returned current_state directly; do not reapply the patch. This is the same captured snapshot, not a new live sample. No files or game actions are accessible.",
+        description: "Recover this request's complete, privacy-filtered duel snapshot and revision if the delta's base revision is missing, compacted or unclear. Omitted delta fields are unchanged, not missing. Before asking the user to resend omitted information, recover the base here. Adopt the returned current_state directly; do not reapply the patch. This is the same captured snapshot, not a new live sample. The result also carries the current deck and cached_deck_notes: use it when a turn omitted them as unchanged and the earlier copy is no longer available. No files or game actions are accessible.",
         input_schema: json!({"type":"object","properties":{},"required":[],"additionalProperties":false}),
     }
 }
@@ -59,6 +73,7 @@ impl StateTracker {
         let snapshot = StateSnapshot {
             revision: self.issued_revision,
             value: Arc::new(state.clone()),
+            reference: None,
         };
         let full = json!({"current_state":state,"state_update":{"mode":"full","revision":snapshot.revision}});
         // Taking the baseline makes cancellation, failure and invalid replies
@@ -78,6 +93,25 @@ impl StateTracker {
         if snapshot.revision == self.issued_revision {
             self.confirmed = Some(snapshot);
         }
+    }
+}
+
+/// Whether this duel's conversation already holds the current deck list and
+/// notes. Like the state baseline, only a successfully completed request
+/// confirms it: cancellation, failure and invalid replies resend everything.
+#[derive(Default)]
+pub struct ReferenceTracker {
+    confirmed: Option<String>,
+}
+
+impl ReferenceTracker {
+    /// True when the deck and notes must be sent in full with this request.
+    pub fn prepare(&mut self, fingerprint: &str) -> bool {
+        self.confirmed.take().as_deref() != Some(fingerprint)
+    }
+
+    pub fn confirm(&mut self, fingerprint: String) {
+        self.confirmed = Some(fingerprint);
     }
 }
 
@@ -240,6 +274,40 @@ mod tests {
             }
         }
         value
+    }
+
+    #[test]
+    fn reference_is_resent_until_confirmed_and_whenever_it_changes() {
+        let mut tracker = ReferenceTracker::default();
+        assert!(tracker.prepare("deck-a"));
+        // The first request failed or was cancelled: nothing was confirmed.
+        assert!(tracker.prepare("deck-a"));
+        tracker.confirm("deck-a".into());
+        assert!(!tracker.prepare("deck-a"));
+        // An omitted reference still needs its own confirmation to stay omitted.
+        assert!(tracker.prepare("deck-a"));
+        tracker.confirm("deck-a".into());
+        assert!(tracker.prepare("deck-b"), "updated notes are sent again");
+    }
+
+    #[test]
+    fn recovery_tool_returns_the_reference_without_overriding_the_snapshot() {
+        let mut tracker = StateTracker::default();
+        let mut snapshot = tracker.prepare(&json!({"lp":8000})).snapshot;
+        assert!(snapshot
+            .tool_result(&json!({}))
+            .unwrap()
+            .get("deck")
+            .is_none());
+        snapshot.reference = Some(Arc::new(
+            json!({"deck":{"main":[]},"cached_deck_notes":"notes","revision":99,"current_state":null}),
+        ));
+        let result = snapshot.tool_result(&json!({})).unwrap();
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["current_state"]["lp"], 8000);
+        assert_eq!(result["cached_deck_notes"], "notes");
+        assert!(result["deck"]["main"].is_array());
+        assert!(snapshot.tool_result(&json!({"x":1})).is_err());
     }
 
     #[test]

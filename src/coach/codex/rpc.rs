@@ -329,7 +329,12 @@ impl StreamEvents {
             }
             "error" => {
                 if params.get("willRetry").and_then(Value::as_bool) != Some(true) {
-                    return Err("Codex turn 返回错误，未保存部分结果。".into());
+                    return Err(match error_category(&params["error"]) {
+                        Some(category) => {
+                            format!("Codex turn 返回错误（{category}），未保存部分结果。")
+                        }
+                        None => "Codex turn 返回错误，未保存部分结果。".into(),
+                    });
                 }
                 if self.done {
                     return Err("完成后的 turn 返回重试错误。".into());
@@ -693,6 +698,26 @@ fn required_id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .and_then(Value::as_str)
         .filter(|id| valid_id(id))
         .ok_or_else(|| "App Server 通知缺少有效身份字段。".into())
+}
+
+/// The machine-readable category of an app-server error, such as
+/// `usageLimitExceeded` or `httpConnectionFailed 401`. Only enum names and an
+/// HTTP status are used; the free-text message may echo upstream details.
+fn error_category(error: &Value) -> Option<String> {
+    let info = error.get("codexErrorInfo")?;
+    let safe = |name: &str| {
+        (!name.is_empty() && name.len() <= 48 && name.chars().all(|ch| ch.is_ascii_alphanumeric()))
+            .then(|| name.to_owned())
+    };
+    if let Some(name) = info.as_str() {
+        return safe(name);
+    }
+    let (name, detail) = info.as_object()?.iter().next()?;
+    let name = safe(name)?;
+    Some(match detail.get("httpStatusCode").and_then(Value::as_u64) {
+        Some(status) if status < 1000 => format!("{name} {status}"),
+        _ => name,
+    })
 }
 
 #[cfg(test)]
