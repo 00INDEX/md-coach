@@ -13,7 +13,7 @@ pub const LEARN_PROMPT: &str = include_str!("../../prompts/learn-deck.md");
 pub const GUIDE_PROMPT: &str = include_str!("../../prompts/guide.md");
 #[cfg(test)]
 pub const SYSTEM_PROMPT: &str = include_str!("../../prompts/chat-system.md");
-pub const PROMPT_VERSION: &str = "learn-deck-v1";
+pub const PROMPT_VERSION: &str = "learn-deck-v2";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DeckCard {

@@ -76,6 +76,32 @@ pub enum AgentEvent {
     PublicText(String),
     /// Bounded observable activity, never model reasoning or notebook contents.
     Activity(AgentActivity),
+    /// Model output for the duel journal only, never shown or sent on:
+    /// commentary between tool calls, or a partial answer the client
+    /// discarded before retrying. Never model reasoning.
+    Transcript(Transcript),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transcript {
+    pub id: String,
+    pub phase: TranscriptPhase,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptPhase {
+    Commentary,
+    Discarded,
+}
+
+impl TranscriptPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Commentary => "commentary",
+            Self::Discarded => "discarded",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -99,6 +125,13 @@ pub enum AgentActivity {
         quiet_seconds: u64,
         output_bytes: usize,
         timed_out: bool,
+    },
+    /// The client reported an error it will retry: the request starts over
+    /// and partial output is dropped. `reason` is redacted and bounded.
+    Retry {
+        category: Option<String>,
+        reason: String,
+        discarded_bytes: usize,
     },
 }
 

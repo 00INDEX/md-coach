@@ -471,6 +471,19 @@ fn start_job_recorded(
                     first_text_ms = Some(crate::timestamp_ms().saturating_sub(started_at_unix_ms));
                 }
             }
+            if let AgentEvent::Transcript(transcript) = &event {
+                // Journal-only: neither shown nor kept in the app log.
+                if let Some(journal) = &worker_journal {
+                    let sha = journal.blob(&transcript.text);
+                    journal.event(
+                        "agent_message",
+                        serde_json::json!({"job_id":id,"item":transcript.id,
+                            "phase":transcript.phase.as_str(),"bytes":transcript.text.len(),
+                            "blob":format!("blobs/{sha}.txt")}),
+                    );
+                }
+                return;
+            }
             if let Some(journal) = &worker_journal {
                 match &event {
                     AgentEvent::Activity(activity) => journal.event(
@@ -1127,7 +1140,7 @@ fn handle_progress(view: &mut View, event: AgentEvent) {
         {
             generation.phase = GenerationPhase::Writing;
         }
-        AgentEvent::Activity(_) => {}
+        AgentEvent::Activity(_) | AgentEvent::Transcript(_) => {}
     }
 }
 

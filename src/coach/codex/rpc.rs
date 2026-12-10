@@ -5,11 +5,12 @@ use super::super::{
     clean_text, is_analysis, CodexEvent, EventDecoder, MAX_ANSWER_BYTES, MAX_ITEMS,
 };
 use crate::coach::answer_stream::public_answer_prefix;
-use crate::coach::provider::AgentActivity;
+use crate::coach::provider::{AgentActivity, Transcript, TranscriptPhase};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const MAX_PENDING: usize = 64;
+const MAX_COMMENTARY_CHARS: usize = 16 * 1024;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
 fn web_activity(id: &str, item: &Value, complete: bool) -> AgentActivity {
@@ -57,12 +58,12 @@ fn web_activity(id: &str, item: &Value, complete: bool) -> AgentActivity {
             }
         }
     } else {
-        if let Some(url) = action.get("url").and_then(Value::as_str) {
-            // Keep public page identity, not credentials, query parameters or fragments.
-            let url = url.split(['?', '#']).next().unwrap_or("");
-            if url.starts_with("https://") && !url.contains('@') {
-                targets.push(safe(url));
-            }
+        if let Some(url) = action
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(public_url)
+        {
+            targets.push(url);
         }
         if let Some(pattern) = action.get("pattern").and_then(Value::as_str) {
             targets.push(safe(pattern));
@@ -87,6 +88,113 @@ fn web_activity(id: &str, item: &Value, complete: bool) -> AgentActivity {
         .into(),
         targets,
     }
+}
+
+/// The public identity of a page the model opened: host, decoded path and
+/// short plain query values (such as `cid=4041`), so a journal shows which
+/// page it was. Userinfo, fragments, credential-like parameters and
+/// key-like path segments are dropped. Returns None for non-web URLs.
+fn public_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "https" | "http") {
+        return None;
+    }
+    let rest = rest.split('#').next().unwrap_or("");
+    let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host, path) = location.split_once('/').unwrap_or((location, ""));
+    if host.is_empty()
+        || host.contains('@')
+        || !host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'))
+    {
+        return None;
+    }
+    let mut shown = format!("{scheme}://{}", host.to_ascii_lowercase());
+    for segment in path.split('/') {
+        let segment = percent_decode(segment);
+        shown.push('/');
+        shown.push_str(if key_like(&segment) { "…" } else { &segment });
+    }
+    let parameters: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let lower = name.to_ascii_lowercase();
+            let plain_name = !name.is_empty()
+                && name.len() <= 24
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            let private = [
+                "key", "token", "auth", "sig", "secret", "pass", "session", "code", "state",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker));
+            let value = percent_decode(value);
+            let plain_value = value.chars().count() <= 40
+                && !key_like(&value)
+                && value
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | ' '));
+            (plain_name && !private && plain_value).then(|| format!("{name}={value}"))
+        })
+        .collect();
+    if !parameters.is_empty() {
+        shown.push('?');
+        shown.push_str(&parameters.join("&"));
+    }
+    Some(shown.chars().take(300).collect())
+}
+
+/// `%XX` sequences decoded when the result is printable UTF-8, so non-ASCII
+/// slugs stay readable; otherwise the original text.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = |at: usize| {
+            bytes
+                .get(at)
+                .and_then(|byte| (*byte as char).to_digit(16))
+                .map(|digit| digit as u8)
+        };
+        match (bytes[index], hex(index + 1), hex(index + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push(high << 4 | low);
+                index += 3;
+            }
+            (b'+', _, _) => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            (byte, _, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    match String::from_utf8(decoded) {
+        Ok(text) if !text.chars().any(char::is_control) => text,
+        _ => text.to_owned(),
+    }
+}
+
+/// A token, signature or hash rather than a word: a JWT, a known secret
+/// prefix, or 32+ characters with no word separator mixing letters and digits.
+fn key_like(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let jwt = text.starts_with("eyJ") && text.matches('.').count() >= 2;
+    let prefixed = ["sk-", "sess-", "ghp_", "github_pat_", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix));
+    let opaque = text.len() >= 32
+        && !text.contains(['-', '.', ' '])
+        && text.chars().any(|ch| ch.is_ascii_digit())
+        && text.chars().any(|ch| ch.is_ascii_alphabetic());
+    jwt || prefixed || opaque
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -342,6 +450,22 @@ impl StreamEvents {
                 self.clear_public(emit);
                 self.final_text = None;
                 self.final_explicit = false;
+                let mut discarded_bytes = 0;
+                for (id, item) in &self.items {
+                    if item.kind == Kind::Assistant && !item.completed && !item.raw.is_empty() {
+                        discarded_bytes += item.raw.len();
+                        emit(CodexEvent::Transcript(Transcript {
+                            id: id.clone(),
+                            phase: TranscriptPhase::Discarded,
+                            text: item.raw.clone(),
+                        }));
+                    }
+                }
+                emit(CodexEvent::Activity(AgentActivity::Retry {
+                    category: error_category(&params["error"]),
+                    reason: retry_reason(&params["error"]),
+                    discarded_bytes,
+                }));
                 for item in self.items.values_mut() {
                     if item.kind == Kind::Assistant {
                         item.raw.clear();
@@ -556,11 +680,17 @@ impl StreamEvents {
                 Kind::Plan | Kind::Compaction => {
                     emit(CodexEvent::Status("正在整理分析上下文…".into()))
                 }
-                Kind::Reasoning
-                | Kind::Commentary
-                | Kind::User
-                | Kind::Notebook
-                | Kind::StateRead => {}
+                Kind::Commentary => {
+                    let text = value.get("text").and_then(Value::as_str).unwrap_or("");
+                    if complete && !text.trim().is_empty() {
+                        emit(CodexEvent::Transcript(Transcript {
+                            id: id.clone(),
+                            phase: TranscriptPhase::Commentary,
+                            text: text.chars().take(MAX_COMMENTARY_CHARS).collect(),
+                        }));
+                    }
+                }
+                Kind::Reasoning | Kind::User | Kind::Notebook | Kind::StateRead => {}
                 Kind::Assistant => unreachable!(),
             }
         }
@@ -703,6 +833,19 @@ fn required_id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 /// The machine-readable category of an app-server error, such as
 /// `usageLimitExceeded` or `httpConnectionFailed 401`. Only enum names and an
 /// HTTP status are used; the free-text message may echo upstream details.
+/// Codex's own retry message (e.g. a disconnect or an incomplete response)
+/// with any details, redacted, so a journal shows why output started over.
+fn retry_reason(error: &Value) -> String {
+    let text = [error.get("message"), error.get("additionalDetails")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    super::super::redact_diagnostic(&text)
+}
+
 fn error_category(error: &Value) -> Option<String> {
     let info = error.get("codexErrorInfo")?;
     let safe = |name: &str| {
@@ -758,6 +901,88 @@ mod tests {
         assert!(encoded.contains("https://example.org/rule"));
         assert!(!encoded.contains("secret"));
         assert!(!encoded.contains("#private"));
+    }
+
+    #[test]
+    fn opened_pages_keep_their_address_without_credentials() {
+        // A long path was once taken for an opaque key and hidden entirely.
+        assert_eq!(
+            public_url("https://www.db.yugioh-card.com/yugiohdb/faq_search.action?ope=5&fid=12345&request_locale=ja").as_deref(),
+            Some("https://www.db.yugioh-card.com/yugiohdb/faq_search.action?ope=5&fid=12345&request_locale=ja")
+        );
+        assert_eq!(
+            public_url("https://Wiki.Example.org/wiki/%E9%BB%91%E9%AD%94%E5%AF%BC?access_token=abc&q=a+b#top").as_deref(),
+            Some("https://wiki.example.org/wiki/黑魔导?q=a b")
+        );
+        assert_eq!(
+            public_url("http://example.org/files/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08/guide").as_deref(),
+            Some("http://example.org/files/…/guide")
+        );
+        assert_eq!(
+            public_url("https://example.org/a/sk-live1234/b?sig=x&page=2").as_deref(),
+            Some("https://example.org/a/…/b?page=2")
+        );
+        assert_eq!(
+            public_url(
+                "https://example.org/master-duel-dark-magician-diabellstar-combo-guide-2026"
+            )
+            .as_deref(),
+            Some("https://example.org/master-duel-dark-magician-diabellstar-combo-guide-2026")
+        );
+        assert_eq!(public_url("https://user:pass@example.org/"), None);
+        assert_eq!(public_url("file:///C:/secret.txt"), None);
+        assert_eq!(public_url("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn retries_and_commentary_reach_the_journal_but_never_the_answer() {
+        let mut stream = state();
+        stream.bind_turn("turn-a").unwrap();
+        let mut out = Vec::new();
+        event(&mut stream,"item/completed",json!({"threadId":"thread-a","turnId":"turn-a","item":{"id":"c","type":"agentMessage","phase":"commentary","text":"先查展开教程"}}),&mut out).unwrap();
+        delta(
+            &mut stream,
+            "a",
+            r#"{"complete":true,"notes_markdown":"草稿"#,
+            &mut out,
+        );
+        event(&mut stream,"error",json!({"threadId":"thread-a","turnId":"turn-a","willRetry":true,
+            "error":{"message":"stream disconnected before completion","additionalDetails":"Authorization: Bearer sk-secret",
+            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}}),&mut out).unwrap();
+        let transcripts: Vec<_> = out
+            .iter()
+            .filter_map(|event| match event {
+                CodexEvent::Transcript(t) => Some((t.phase, t.text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            transcripts,
+            vec![
+                (TranscriptPhase::Commentary, "先查展开教程"),
+                (
+                    TranscriptPhase::Discarded,
+                    r#"{"complete":true,"notes_markdown":"草稿"#
+                ),
+            ]
+        );
+        let retry = out
+            .iter()
+            .find_map(|event| match event {
+                CodexEvent::Activity(AgentActivity::Retry {
+                    category,
+                    reason,
+                    discarded_bytes,
+                }) => Some((category.clone(), reason.clone(), *discarded_bytes)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(retry.0.as_deref(), Some("responseStreamDisconnected"));
+        assert!(retry.1.starts_with("stream disconnected before completion"));
+        assert!(!retry.1.contains("sk-secret"));
+        assert_eq!(retry.2, r#"{"complete":true,"notes_markdown":"草稿"#.len());
+        complete(&mut stream, "b", r#"{"complete":false}"#, &mut out);
+        assert_eq!(stream.finish().unwrap().0, r#"{"complete":false}"#);
     }
 
     fn state() -> StreamEvents {
