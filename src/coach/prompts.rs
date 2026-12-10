@@ -12,13 +12,21 @@ use std::path::{Path, PathBuf};
 const MAX_PROMPT_FILE_BYTES: usize = 64 * 1024;
 #[cfg(test)]
 const INTERACTION_BUILTIN: &str = include_str!("../../prompts/interaction.md");
-const FILES: [&str; 6] = [
+const FILES: [&str; 14] = [
     "chat-system.md",
     "guide.md",
     "learn-deck.md",
     "interaction.md",
     "quick-answer.md",
     "continue.md",
+    "judge.md",
+    "conversation.md",
+    "ask.md",
+    "judge-guide-task.md",
+    "judge-quick-task.md",
+    "step-limit.md",
+    "stateless.md",
+    "offline-learning.md",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +66,23 @@ pub struct PromptSet {
     pub interaction: String,
     pub quick: String,
     pub continuation: String,
+    /// Complete instructions of the small, fast model. It never receives the
+    /// system or interaction prompts.
+    pub judge: String,
+    /// Opening of every duel request: how to read the conversation and the
+    /// incremental state.
+    pub conversation: String,
+    /// Task of a free question.
+    pub ask: String,
+    /// The small model's task for a guide and for a quick answer.
+    pub judge_guide_task: String,
+    pub judge_quick_task: String,
+    /// The player's step cap; `{limit}` is replaced by the number.
+    pub step_limit: String,
+    /// Put first when the service keeps no conversation and has no tools.
+    pub stateless: String,
+    /// Put first when learning on a service that cannot search the web.
+    pub offline_learning: String,
     pub source: PromptSource,
 }
 
@@ -86,6 +111,14 @@ impl PromptSet {
             interaction: texts.next().unwrap(),
             quick: texts.next().unwrap(),
             continuation: texts.next().unwrap(),
+            judge: texts.next().unwrap(),
+            conversation: texts.next().unwrap(),
+            ask: texts.next().unwrap(),
+            judge_guide_task: texts.next().unwrap(),
+            judge_quick_task: texts.next().unwrap(),
+            step_limit: texts.next().unwrap(),
+            stateless: texts.next().unwrap(),
+            offline_learning: texts.next().unwrap(),
             source: PromptSource::Disk {
                 directory: directory.canonicalize()?,
             },
@@ -101,6 +134,14 @@ impl PromptSet {
             interaction: INTERACTION_BUILTIN.into(),
             quick: include_str!("../../prompts/quick-answer.md").into(),
             continuation: include_str!("../../prompts/continue.md").into(),
+            judge: include_str!("../../prompts/judge.md").into(),
+            conversation: include_str!("../../prompts/conversation.md").into(),
+            ask: include_str!("../../prompts/ask.md").into(),
+            judge_guide_task: include_str!("../../prompts/judge-guide-task.md").into(),
+            judge_quick_task: include_str!("../../prompts/judge-quick-task.md").into(),
+            step_limit: include_str!("../../prompts/step-limit.md").into(),
+            stateless: include_str!("../../prompts/stateless.md").into(),
+            offline_learning: include_str!("../../prompts/offline-learning.md").into(),
             source: PromptSource::Builtin,
         }
     }
@@ -113,6 +154,14 @@ impl PromptSet {
             &self.interaction,
             &self.quick,
             &self.continuation,
+            &self.judge,
+            &self.conversation,
+            &self.ask,
+            &self.judge_guide_task,
+            &self.judge_quick_task,
+            &self.step_limit,
+            &self.stateless,
+            &self.offline_learning,
         ]) {
             validate_text(name, text)?;
         }
@@ -146,10 +195,43 @@ impl PromptSet {
         })
     }
 
+    /// The small model's task for this mode.
+    pub fn judge_task(&self, mode: AdviceMode) -> &str {
+        if mode == AdviceMode::Guide {
+            self.judge_guide_task.trim_end()
+        } else {
+            self.judge_quick_task.trim_end()
+        }
+    }
+
+    /// The player's step cap for a route answer; empty when the route is
+    /// written to its end or the mode lists no route.
+    pub fn step_limit_notice(&self, mode: AdviceMode, limit: Option<u32>) -> String {
+        match limit {
+            Some(limit) if matches!(mode, AdviceMode::Guide | AdviceMode::Continue) => self
+                .step_limit
+                .trim_end()
+                .replace("{limit}", &limit.to_string()),
+            _ => String::new(),
+        }
+    }
+
+    pub fn conversation_preamble(&self) -> &str {
+        self.conversation.trim_end()
+    }
+
+    pub fn stateless_notice(&self) -> &str {
+        self.stateless.trim_end()
+    }
+
+    pub fn offline_learning_notice(&self) -> &str {
+        self.offline_learning.trim_end()
+    }
+
     pub fn instructions_for(&self, mode: AdviceMode) -> String {
         let task = match mode {
             AdviceMode::Guide => self.guide.as_str(),
-            AdviceMode::Ask => "请直接回答 user_query，给出必要依据与可供玩家执行的建议。",
+            AdviceMode::Ask => self.ask.trim_end(),
             AdviceMode::Quick => self.quick.as_str(),
             AdviceMode::Continue => self.continuation.as_str(),
         };
@@ -217,6 +299,14 @@ mod tests {
                 "交互词",
                 "快速词",
                 "继续词",
+                "判断词",
+                "对话说明",
+                "提问词",
+                "小模型展开任务",
+                "小模型快速任务",
+                "最多 {limit} 步",
+                "无状态说明",
+                "离线学习说明",
             ]) {
                 fs::write(root.join("prompts").join(name), text).unwrap();
             }

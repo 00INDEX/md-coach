@@ -1,5 +1,12 @@
-//! Durable per-duel diagnostics. Only filtered game data and public agent output.
+//! Durable per-duel diagnostics: filtered game data, the prompts sent to the
+//! model, and its public output. Private reasoning is never recorded.
 //! Segments are retained across duel changes and application restarts.
+//!
+//! Each request's full prompt is recorded so a weak answer can be traced to
+//! the exact instructions and data the model saw. Long texts that recur in
+//! many prompts (deck notes, the deck list) are written once per duel under
+//! `blobs/<sha256>.txt` and replaced in the logged prompt by a marker such as
+//! `⟦cached_deck_notes:0123456789abcdef⟧`.
 use crate::{catalog::CardCatalog, CardInstance, DuelSnapshot, Error, Visibility};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,6 +24,66 @@ const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static LAST_IO_ERROR_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A long text embedded in prompts, stored once per duel instead of inline.
+pub struct PromptReference {
+    pub name: &'static str,
+    encoding: Encoding,
+    /// For `JsonString`: the raw text. For `Verbatim`: unused.
+    text: String,
+    /// The exact forms in which the text appears inside a prompt.
+    embedded: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    /// Stored as raw text; inside the prompt it appears JSON-escaped, so
+    /// expanding a marker means escaping the blob again.
+    JsonString,
+    /// Stored exactly as it appears; expanding a marker inserts the blob.
+    Verbatim,
+}
+
+impl PromptReference {
+    /// Plain text that prompts carry as a JSON string value.
+    pub fn json_string(name: &'static str, text: &str) -> Self {
+        let quoted = serde_json::to_string(text).unwrap_or_default();
+        let escaped = quoted
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or_default()
+            .to_owned();
+        Self {
+            name,
+            encoding: Encoding::JsonString,
+            text: text.to_owned(),
+            embedded: vec![escaped],
+        }
+    }
+
+    /// A value that prompts carry as compact JSON, in field order or with
+    /// sorted keys (as part of a larger `serde_json::Value`). Each form found
+    /// is stored as its own blob, so markers expand back exactly.
+    pub fn json_value(name: &'static str, value: &impl serde::Serialize) -> Self {
+        let ordered = serde_json::to_string(value).unwrap_or_default();
+        let sorted = serde_json::to_value(value)
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let mut embedded = vec![ordered];
+        if sorted != embedded[0] {
+            embedded.push(sorted);
+        }
+        Self {
+            name,
+            encoding: Encoding::Verbatim,
+            text: String::new(),
+            embedded,
+        }
+    }
+}
+
+/// Texts shorter than this are left inline.
+const MIN_REFERENCE_BYTES: usize = 256;
 
 pub struct DuelJournal {
     pub marker: String,
@@ -94,6 +161,69 @@ impl DuelJournal {
             if let Err(error) = writer.append(&self.directory, name, detail) {
                 report_io("append", &error);
             }
+        }
+    }
+
+    /// Record the exact prompt of a request, with recurring long texts moved
+    /// to per-duel blobs. `references.<name>` lists each marker with its blob
+    /// and how to expand it: `verbatim` inserts the blob, `json_string`
+    /// inserts the blob JSON-escaped (without the surrounding quotes).
+    pub fn prompt(&self, id: u64, prompt: &str, references: &[PromptReference]) {
+        let mut text = prompt.to_owned();
+        let mut stored = serde_json::Map::new();
+        for reference in references {
+            let mut markers = Vec::new();
+            for form in &reference.embedded {
+                if form.len() < MIN_REFERENCE_BYTES || !text.contains(form.as_str()) {
+                    continue;
+                }
+                let (content, encoding) = match reference.encoding {
+                    Encoding::JsonString => (reference.text.as_str(), "json_string"),
+                    Encoding::Verbatim => (form.as_str(), "verbatim"),
+                };
+                let sha = format!("{:x}", Sha256::digest(content.as_bytes()));
+                let marker = format!("⟦{}:{}⟧", reference.name, &sha[..16]);
+                text = text.replace(form.as_str(), &marker);
+                self.store_blob(&sha, content);
+                markers.push(
+                    json!({"marker":marker,"blob":format!("blobs/{sha}.txt"),"encoding":encoding}),
+                );
+            }
+            if !markers.is_empty() {
+                stored.insert(reference.name.into(), Value::Array(markers));
+            }
+        }
+        self.event(
+            "prompt",
+            json!({"job_id":id,"prompt_sha256":format!("{:x}",Sha256::digest(prompt.as_bytes())),
+                "prompt_bytes":prompt.len(),"text":text,"references":stored}),
+        );
+    }
+
+    /// Store a text once per duel and return its SHA-256, for versions of
+    /// deck notes that change during the duel.
+    pub fn blob(&self, content: &str) -> String {
+        let sha = format!("{:x}", Sha256::digest(content.as_bytes()));
+        self.store_blob(&sha, content);
+        sha
+    }
+
+    fn store_blob(&self, sha: &str, content: &str) {
+        let directory = self.directory.join("blobs");
+        let result = std::fs::create_dir_all(&directory).and_then(|()| {
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(directory.join(format!("{sha}.txt")))
+            {
+                Ok(mut file) => file.write_all(content.as_bytes()),
+                // Content-addressed: an existing file already holds this text.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error),
+            }
+        });
+        if let Err(error) = result {
+            report_io("blob", &error);
         }
     }
 
@@ -186,7 +316,7 @@ impl DuelJournal {
         packet.as_object_mut().unwrap().remove("cached_deck_notes");
         self.event("request",json!({"job_id":id,"mode":mode,"packet":packet,"memory_sha256":memory_sha256,
             "request_snapshot":snapshot,"prompt_files":{"system":prompts.system,"interaction":prompts.interaction,
-            "guide":prompts.guide,"quick":prompts.quick,"continue":prompts.continuation}}));
+            "guide":prompts.guide,"quick":prompts.quick,"continue":prompts.continuation,"judge":prompts.judge}}));
     }
 }
 
@@ -363,6 +493,7 @@ mod tests {
         let mut files = std::fs::read_dir(directory)
             .unwrap()
             .map(|p| p.unwrap().path())
+            .filter(|path| path.is_file())
             .collect::<Vec<_>>();
         files.sort();
         files
@@ -522,5 +653,74 @@ mod tests {
             old.iter().find(|e| e["event"] == "request").unwrap()["detail"]["memory_sha256"],
             "note-hash"
         );
+    }
+
+    #[test]
+    fn prompts_are_recorded_with_recurring_texts_stored_once() {
+        #[derive(serde::Serialize)]
+        struct Deck {
+            zeta: String,
+            alpha: Vec<String>,
+        }
+        let f = Fixture::new();
+        let journal = DuelJournal::create(&f.0, 1, "prompts", 1 << 20).unwrap();
+        let notes = format!("## 路线\n\"引号\" {}", "心得".repeat(200));
+        let deck = Deck {
+            zeta: "效果".repeat(100),
+            alpha: vec!["灰流丽".into()],
+        };
+        let references = [
+            PromptReference::json_string("cached_deck_notes", &notes),
+            PromptReference::json_value("deck", &deck),
+            PromptReference::json_string("short", "too short to move"),
+        ];
+        // Learning embeds the deck in field order, questions with sorted keys.
+        let learning = format!("学习说明\n{}", serde_json::to_string(&deck).unwrap());
+        let question = format!(
+            "提问说明\n{}",
+            json!({"cached_deck_notes":notes,"deck":deck,"user_query":"快速回答"})
+        );
+        journal.prompt(1, &learning, &references);
+        journal.prompt(2, &question, &references);
+        journal.prompt(3, &question, &references);
+        let all = events(&journal.directory);
+        let prompts: Vec<_> = all.iter().filter(|e| e["event"] == "prompt").collect();
+        assert_eq!(prompts.len(), 3);
+        // Two deck forms plus the notes, each stored once.
+        let blobs = journal.directory.join("blobs");
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 3);
+        for (event, original) in [(prompts[0], &learning), (prompts[2], &question)] {
+            let detail = &event["detail"];
+            let mut text = detail["text"].as_str().unwrap().to_owned();
+            assert!(!text.contains("心得心得") && !text.contains("效果效果"));
+            assert!(detail["references"].get("short").is_none());
+            for markers in detail["references"].as_object().unwrap().values() {
+                for marker in markers.as_array().unwrap() {
+                    let blob = std::fs::read_to_string(
+                        journal.directory.join(marker["blob"].as_str().unwrap()),
+                    )
+                    .unwrap();
+                    let inserted = match marker["encoding"].as_str().unwrap() {
+                        "verbatim" => blob,
+                        _ => PromptReference::json_string("x", &blob).embedded.remove(0),
+                    };
+                    text = text.replace(marker["marker"].as_str().unwrap(), &inserted);
+                }
+            }
+            assert_eq!(&text, original);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(text.as_bytes())),
+                detail["prompt_sha256"].as_str().unwrap()
+            );
+        }
+        let notes_blob = prompts[2]["detail"]["references"]["cached_deck_notes"][0]["blob"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            std::fs::read_to_string(journal.directory.join(&notes_blob)).unwrap(),
+            notes
+        );
+        assert_eq!(format!("blobs/{}.txt", journal.blob(&notes)), notes_blob);
     }
 }

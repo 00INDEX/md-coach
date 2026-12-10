@@ -3,5 +3,29 @@
   "reasoning_effort": null,
   "fast_mode": false,
   "learning_timeout_seconds": 600,
-  "answer_timeout_seconds": 180
+  "answer_timeout_seconds": 180,
+  "quick_reasoning_effort": null,
+  "auto_quick_answer": false,
+  "guide_max_steps": null,
+  "fast_model": null,
+  "services": {
+    "main": {
+      "kind": "codex",
+      "base_url": null,
+      "api_key": null,
+      "api_key_env": null,
+      "headers": null,
+      "api": null,
+      "extra_body": null
+    },
+    "fast": {
+      "kind": null,
+      "base_url": null,
+      "api_key": null,
+      "api_key_env": null,
+      "headers": null,
+      "api": null,
+      "extra_body": null
+    }
+  }
 }

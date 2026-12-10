@@ -140,8 +140,7 @@ fn chip(ui: &mut egui::Ui, state: State) {
             .layout_no_wrap(state.label().into(), FontId::proportional(10.5), color);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(label.size().x + 36.0, 26.0), Sense::hover());
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, state.label()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, state.label()));
     ui.painter()
         .rect_filled(rect, 8, color.gamma_multiply(0.075));
     ui.painter().rect_stroke(
@@ -393,7 +392,7 @@ mod tests {
                     // Bound elapsed display as in an actual timed request.
                     let mut view = view;
                     view.generation.as_mut().unwrap().ended_at_unix_ms = Some(900_000);
-                    let _ = ctx.run(
+                    ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(Rect::from_min_size(
                                 Pos2::ZERO,
@@ -401,13 +400,13 @@ mod tests {
                             )),
                             ..Default::default()
                         },
-                        |ctx| {
+                        |root| {
                             egui::CentralPanel::default()
                                 .frame(
                                     egui::Frame::new()
                                         .inner_margin(egui::Margin::symmetric(16, 12)),
                                 )
-                                .show(ctx, |ui| {
+                                .show(root, |ui| {
                                     strip(ui, &view);
                                     assert!(
                                         ui.min_rect().right() <= width - 16.0 + 0.5,
@@ -415,7 +414,9 @@ mod tests {
                                     );
                                 });
                         },
-                    );
+                    )
+                    .textures_delta
+                    .clear();
                 }
             }
         }

@@ -20,7 +20,7 @@ struct ClickedCard {
 }
 
 fn detail_id() -> egui::Id {
-    egui::Id::new("clicked-card-detail")
+    egui::Id::unique("clicked-card-detail")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +227,20 @@ impl Renderer {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.5, 3.0);
             ui.spacing_mut().interact_size.y = 24.0;
+            self.inline_parts(ui, text, heading, streaming);
+        });
+    }
+
+    /// Emit one line's text, card chips and zone chips into the caller's own
+    /// wrapping layout, so other widgets can share the row.
+    pub(super) fn inline_parts(
+        &self,
+        ui: &mut egui::Ui,
+        text: &str,
+        heading: bool,
+        streaming: bool,
+    ) {
+        {
             for part in references::parse(text, streaming) {
                 match part {
                     Inline::Text(text) => plain(ui, text, heading, false),
@@ -246,38 +260,40 @@ impl Renderer {
                     }
                 }
             }
-        });
+        }
     }
 
     fn card(&self, ui: &mut egui::Ui, card: &CardText) {
         let kind = CardKind::of(card);
         let color = kind.color();
+        let size = text_size(ui);
         let mut job = egui::text::LayoutJob::simple_singleline(
             card.display_name.clone(),
-            FontId::proportional(12.0),
+            FontId::proportional(size - 0.5),
             color,
         );
         job.wrap.max_width = (ui.available_width() - 30.0).max(24.0);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
-        let label = ui.fonts(|fonts| fonts.layout_job(job));
+        let label = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(label.size().x + 30.0, 24.0), Sense::click());
         let rect = rect.translate(egui::vec2(0.0, -REFERENCE_RISE));
+        // A quiet tint at rest; the outline appears only as hover feedback, so
+        // a screen full of card names does not compete with the step itself.
         ui.painter().rect_filled(
             rect,
             6,
-            color.gamma_multiply(if response.hovered() { 0.14 } else { 0.07 }),
+            color.gamma_multiply(if response.hovered() { 0.15 } else { 0.08 }),
         );
-        ui.painter().rect_stroke(
-            rect.shrink(0.5),
-            6,
-            Stroke::new(
-                1.0_f32,
-                color.gamma_multiply(if response.hovered() { 0.55 } else { 0.24 }),
-            ),
-            egui::StrokeKind::Inside,
-        );
+        if response.hovered() {
+            ui.painter().rect_stroke(
+                rect.shrink(0.5),
+                6,
+                Stroke::new(1.0_f32, color.gamma_multiply(0.5)),
+                egui::StrokeKind::Inside,
+            );
+        }
         let index = match kind {
             CardKind::Monster | CardKind::Unknown => 0,
             CardKind::Spell => 1,
@@ -301,9 +317,8 @@ impl Renderer {
             label,
             color,
         );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &card.display_name)
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &card.display_name));
         if response.clicked() {
             ui.ctx().data_mut(|data| {
                 if data
@@ -393,7 +408,7 @@ impl Renderer {
             ctx.data_mut(|data| data.remove::<ClickedCard>(detail_id()));
             return;
         };
-        let screen = ctx.screen_rect().shrink(10.0);
+        let screen = ctx.content_rect().shrink(10.0);
         let width = (screen.width() - 24.0).clamp(160.0, 320.0);
         let position = egui::pos2(
             opened.anchor.left().clamp(
@@ -471,8 +486,17 @@ impl Renderer {
             ],
             Stroke::new(1.0_f32, LINE),
         );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
     }
+}
+
+/// Body size of the surrounding scope: a caller may enlarge one line (the
+/// pinned current step) through the scope's font override.
+pub(super) fn text_size(ui: &egui::Ui) -> f32 {
+    ui.style()
+        .override_font_id
+        .as_ref()
+        .map_or(12.5, |font| font.size)
 }
 
 fn plain(ui: &mut egui::Ui, text: &str, emphasis: bool, code: bool) {
@@ -484,7 +508,7 @@ fn plain(ui: &mut egui::Ui, text: &str, emphasis: bool, code: bool) {
             font_id: if code {
                 FontId::monospace(11.5)
             } else {
-                FontId::proportional(12.5)
+                FontId::proportional(text_size(ui))
             },
             color: if emphasis {
                 Color32::from_rgb(240, 242, 249)
@@ -572,7 +596,7 @@ mod tests {
     fn clicked_card_stays_open_and_dismisses_on_an_outside_click() {
         let (ctx, renderer) = fixture();
         let frame = |events| {
-            let _ = ctx.run(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -581,15 +605,18 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
+                    let ctx = &root.ctx().clone();
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
+                        .show(root, |ui| {
                             renderer.draw(ui, "[[card:灰流丽]]", false);
                         });
                     renderer.show_clicked_card(ctx);
                 },
-            );
+            )
+            .textures_delta
+            .clear();
         };
         for _ in 0..3 {
             frame(vec![]);
@@ -629,7 +656,7 @@ mod tests {
         let (ctx, renderer) = fixture();
         let text = "1. 发动[[card:死者苏生]]，选择[[zone:self.graveyard]]中的[[card:灰流丽]]。\n- [[card:无限泡影]]：[[zone:hand]] / [[zone:banished]] / [[zone:extra]] / [[zone:deck]]。\n[[card:测试用的一张名字非常非常非常非常非常非常非常长的卡片]]\n结束。";
         for width in [240.0, 288.0, 344.0, 484.0] {
-            let _ = ctx.run(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -637,10 +664,10 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
+                        .show(root, |ui| {
                             renderer.draw(ui, text, false);
                             assert!(
                                 ui.min_rect().right() <= width + 0.5,
@@ -649,7 +676,9 @@ mod tests {
                             );
                         });
                 },
-            );
+            )
+            .textures_delta
+            .clear();
         }
     }
 
@@ -682,7 +711,7 @@ mod tests {
         let mut texture_updates = Vec::new();
         let mut last_frame = None;
         for _ in 0..3 {
-            let mut output = ctx.run(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -690,9 +719,9 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
                     super::super::draw(
-                        ctx,
+                        root,
                         &view,
                         &mut String::new(),
                         false,
@@ -702,37 +731,143 @@ mod tests {
                     );
                 },
             );
-            texture_updates.append(&mut output.textures_delta.set);
+            texture_updates.extend(
+                output
+                    .textures_delta
+                    .set
+                    .drain()
+                    .flat_map(|(id, deltas)| deltas.into_iter().map(move |delta| (id, delta))),
+            );
             last_frame = Some(output);
         }
-        let mut output = last_frame.unwrap();
-        output.textures_delta.set = texture_updates;
-        rasterize(&ctx, output, 760, 1400).save(target).unwrap();
+        let output = last_frame.unwrap();
+        rasterize(&ctx, output, texture_updates, 760, 1400)
+            .save(target)
+            .unwrap();
+    }
+
+    /// Same offline export for a tracked step plan: pinned current step,
+    /// finished/current/upcoming cards, a branch line and the latency note.
+    #[test]
+    #[ignore = "exports an offline UI preview to a caller-selected temporary file"]
+    fn export_plan_preview() {
+        let target = std::env::var_os("MD_COACH_UI_PREVIEW").expect("set MD_COACH_UI_PREVIEW");
+        let (ctx, renderer) = fixture();
+        ctx.set_pixels_per_point(2.0);
+        let mut view = crate::coach::controller::View {
+            game_running: true,
+            active: true,
+            stage: crate::coach::controller::Stage::Ready,
+            has_memory: true,
+            ..Default::default()
+        };
+        for (role, text) in [
+            ("user", "展开指导"),
+            ("assistant", "**终场：[[card:灰流丽]]＋盖放[[card:无限泡影]]，2 个阻抗**\n1. 【召唤】[[card:灰流丽]]\n2. 【发动】[[card:死者苏生]]：特召[[zone:self.graveyard]]的[[card:灰流丽]]\n  ↳ 被[[card:无限泡影]]无效：改走第 4 步\n3. 【同调】[[card:测试用的一张名字非常非常非常非常非常非常非常长的卡片]]：素材[[card:灰流丽]]\n4. 【盖放】[[card:无限泡影]]\n5. 【结束】回合结束\n> 对方回合优先无效检索。"),
+            ("user", "快速回答"),
+            ("assistant", "【发动】[[card:灰流丽]]：无效这次检索\n这是对方当前的关键启动点。"),
+        ] {
+            view.messages.push(crate::coach::controller::ChatMessage {
+                role: role.into(),
+                text: text.into(),
+                at_unix_ms: 0,
+            });
+        }
+        view.plan = Some(crate::coach::controller::PlanProgress {
+            message_index: 1,
+            current: 1,
+            total: 5,
+        });
+        view.last_latency = Some(crate::coach::controller::Latency {
+            fast: true,
+            total_ms: 6400,
+            first_text_ms: Some(2100),
+        });
+        let mut settings = super::super::SettingsUi::new(Default::default(), vec![], None);
+        // MD_COACH_UI_SCENE selects a variant: "streaming" shows a route that
+        // is still being written, "settings" opens the settings panel.
+        let scene = std::env::var("MD_COACH_UI_SCENE").unwrap_or_default();
+        let mut busy = false;
+        if scene == "streaming" {
+            view.messages.truncate(1);
+            view.plan = None;
+            view.last_latency = None;
+            view.stage = crate::coach::controller::Stage::Answering;
+            let now = crate::timestamp_ms();
+            view.generation = Some(crate::coach::controller::Generation {
+                started_at_unix_ms: now.saturating_sub(3000),
+                last_event_at_unix_ms: now,
+                ended_at_unix_ms: None,
+                phase: crate::coach::controller::GenerationPhase::Writing,
+                answer_prefix: "**终场：[[card:灰流丽]]＋盖放[[card:无限泡影]]，2 个阻抗**\n1. 【召唤】[[card:灰流丽]]\n2. 【发动】[[card:死者苏生]]：特召[[zone:self.grave".into(),
+                first_text_at_unix_ms: Some(now.saturating_sub(1000)),
+                text_updates: 3,
+            });
+            busy = true;
+        } else if scene == "settings" {
+            settings.open = true;
+            view.auto_quick_answer = true;
+            view.guide_max_steps = Some(3);
+        }
+        let mut texture_updates = Vec::new();
+        let mut last_frame = None;
+        // Advance the clock between frames so the window fade-in has finished.
+        for frame in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(f64::from(frame)),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(380.0, 1000.0),
+                    )),
+                    ..Default::default()
+                },
+                |root| {
+                    super::super::draw(
+                        root,
+                        &view,
+                        &mut String::new(),
+                        busy,
+                        !busy,
+                        &mut settings,
+                        &renderer,
+                    );
+                },
+            );
+            texture_updates.extend(
+                output
+                    .textures_delta
+                    .set
+                    .drain()
+                    .flat_map(|(id, deltas)| deltas.into_iter().map(move |delta| (id, delta))),
+            );
+            last_frame = Some(output);
+        }
+        let output = last_frame.unwrap();
+        rasterize(&ctx, output, texture_updates, 760, 2000)
+            .save(target)
+            .unwrap();
     }
 
     fn rasterize(
         ctx: &egui::Context,
         output: egui::FullOutput,
+        texture_updates: Vec<(egui::TextureId, egui::epaint::ImageDelta)>,
         width: u32,
         height: u32,
     ) -> image::RgbaImage {
         use egui::epaint::{ImageData, Primitive};
         let mut textures: BTreeMap<egui::TextureId, egui::ColorImage> = BTreeMap::new();
-        for (id, delta) in output.textures_delta.set {
-            let pixels = match delta.image {
-                ImageData::Color(image) => (*image).clone(),
-                ImageData::Font(image) => egui::ColorImage {
-                    size: image.size,
-                    pixels: image.srgba_pixels(None).collect(),
-                },
-            };
+        for (id, delta) in texture_updates {
+            let ImageData::Color(image) = delta.image;
+            let pixels = (*image).clone();
             if let Some([x, y]) = delta.pos {
                 let texture = textures.get_mut(&id).unwrap();
-                for row in 0..pixels.size[1] {
-                    let start = (y + row) * texture.size[0] + x;
-                    texture.pixels[start..start + pixels.size[0]].copy_from_slice(
-                        &pixels.pixels[row * pixels.size[0]..(row + 1) * pixels.size[0]],
-                    );
+                let (width, texture_width) = (pixels.width(), texture.width());
+                for row in 0..pixels.height() {
+                    let start = (y + row) * texture_width + x;
+                    texture.pixels_mut()[start..start + width]
+                        .copy_from_slice(&pixels.pixels()[row * width..(row + 1) * width]);
                 }
             } else {
                 textures.insert(id, pixels);
@@ -782,11 +917,10 @@ mod tests {
                             continue;
                         }
                         let uv = a.uv.to_vec2() * wa + b.uv.to_vec2() * wb + c.uv.to_vec2() * wc;
-                        let tx =
-                            ((uv.x * texture.size[0] as f32) as usize).min(texture.size[0] - 1);
-                        let ty =
-                            ((uv.y * texture.size[1] as f32) as usize).min(texture.size[1] - 1);
-                        let texel = texture.pixels[ty * texture.size[0] + tx].to_array();
+                        let [tw, th] = texture.resolution();
+                        let tx = ((uv.x * tw as f32) as usize).min(tw - 1);
+                        let ty = ((uv.y * th as f32) as usize).min(th - 1);
+                        let texel = texture.pixels()[ty * tw + tx].to_array();
                         let colors = [a.color.to_array(), b.color.to_array(), c.color.to_array()];
                         let mut source = [0.0; 4];
                         for i in 0..4 {

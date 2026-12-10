@@ -2,7 +2,7 @@
 name = "md-coach"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "Read-only Master Duel floating-window assistant"
 publish = false
 autobins = false
@@ -13,9 +13,17 @@ autoexamples = false
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "persistence"] }
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Plain HTTP covers local model servers on every platform. HTTPS for hosted
+# OpenAI-compatible services uses the Windows system TLS stack, so the build
+# needs no C toolchain and trusts the same certificates as the browser.
+ureq = { version = "2.12", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
 
 [[bin]]
 name = "md-coach"

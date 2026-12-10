@@ -10,7 +10,25 @@ $codexPath=if($codexCommand){$codexCommand.Source}else{
     $candidates=Get-ChildItem (Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin') -Filter codex.exe -File -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
     if($candidates){$candidates[0].FullName}else{$null}
 }
-if(-not $codexPath){throw 'A supported Codex CLI is required (0.153.4 or 0.154.0-alpha.6.2). Install/sign in to Codex first.'}
+# Codex is only needed when it is the selected model service.
+$useOpenAi=$false
+$configuredSettings=Join-Path $projectRoot 'coach-settings.json'
+if(Test-Path -LiteralPath $configuredSettings){
+    try {
+        $configured=Get-Content -LiteralPath $configuredSettings -Raw -Encoding UTF8 | ConvertFrom-Json
+        # Codex is not needed when neither model service is Codex. Read the
+        # `services` structure, or the flat keys of earlier versions.
+        if($configured.services){
+            $mainKind=$configured.services.main.kind
+            $fastKind=$configured.services.fast.kind
+        } else {
+            $mainKind=$configured.provider
+            $fastKind=$configured.fast_provider
+        }
+        $useOpenAi=($mainKind -eq 'openai') -and ($fastKind -ne 'codex')
+    } catch {$useOpenAi=$false}
+}
+if(-not $codexPath -and -not $useOpenAi){throw 'A supported Codex CLI is required (0.153.4, 0.154.0-alpha.6.2 or 0.167.0-alpha.3.2). Install/sign in to Codex first, or set services.main.kind to "openai" in coach-settings.json.'}
 if($Build -or -not (Test-Path -LiteralPath $exe)){
     Push-Location -LiteralPath $projectRoot
     try {
@@ -25,7 +43,8 @@ if($Build -or -not (Test-Path -LiteralPath $exe)){
 }
 $runtime=Join-Path $projectRoot 'runtime'
 New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-$launchArgs=@('--root',('"'+$projectRoot+'"'),'--codex',('"'+$codexPath+'"'))
+$launchArgs=@('--root',('"'+$projectRoot+'"'))
+if($codexPath){$launchArgs+=@('--codex',('"'+$codexPath+'"'))}
 $settingsPath=Join-Path $projectRoot 'coach-settings.json'
 if(-not (Test-Path -LiteralPath $settingsPath)){
     # Initialize only this project's file. Existing user choices and unknown
@@ -42,7 +61,7 @@ if(-not (Test-Path -LiteralPath $settingsPath)){
     }
 }
 $settings=Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-if(-not $settings.model){
+if(-not $settings.model -and -not $useOpenAi){
     $codexConfig=Join-Path $env:USERPROFILE '.codex\config.toml'
     if(Test-Path -LiteralPath $codexConfig){
         # Read only the established default-model fallback. Do not persist any

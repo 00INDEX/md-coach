@@ -186,7 +186,8 @@ struct Protocol<'a> {
     prompt: &'a str,
     cwd: &'a Path,
     options: &'a CodexOptions,
-    auth: ExternalAuth,
+    /// The ChatGPT login; `None` when a custom provider supplies the model.
+    auth: Option<ExternalAuth>,
     previous_tokens: Vec<SecretBytes>,
     auth_source: Option<PathBuf>,
     initialized: bool,
@@ -209,7 +210,7 @@ impl<'a> Protocol<'a> {
         prompt: &'a str,
         cwd: &'a Path,
         options: &'a CodexOptions,
-        auth: ExternalAuth,
+        auth: Option<ExternalAuth>,
         source: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -263,7 +264,7 @@ impl<'a> Protocol<'a> {
             }
             let params = message.get("params").unwrap_or(&Value::Null);
             match method {
-                "account/login/completed" if self.initialized => {
+                "account/login/completed" if self.initialized && self.auth.is_some() => {
                     if params.get("loginId").is_some_and(|id| !id.is_null())
                         || params.get("success").and_then(Value::as_bool) != Some(true)
                     {
@@ -273,14 +274,16 @@ impl<'a> Protocol<'a> {
                     }
                     self.auth_completed = true;
                 }
-                "account/updated" => match params.get("authMode").and_then(Value::as_str) {
-                    Some("chatgptAuthTokens") => self.auth_mode = true,
-                    Some(_) => return Err("Codex 未采用内存外部认证模式，已停止分析。".into()),
-                    None if self.auth_mode => {
-                        return Err("Codex 登录状态已失效，请重新登录。".into())
+                "account/updated" if self.auth.is_some() => {
+                    match params.get("authMode").and_then(Value::as_str) {
+                        Some("chatgptAuthTokens") => self.auth_mode = true,
+                        Some(_) => return Err("Codex 未采用内存外部认证模式，已停止分析。".into()),
+                        None if self.auth_mode => {
+                            return Err("Codex 登录状态已失效，请重新登录。".into())
+                        }
+                        None => {}
                     }
-                    None => {}
-                },
+                }
                 "configWarning" => emit(CodexEvent::Status(
                     "分析服务返回配置提示，正在检查会话…".into(),
                 )),
@@ -319,10 +322,22 @@ impl<'a> Protocol<'a> {
                     send(Frame::value(
                         &serde_json::json!({"method":"initialized","params":{}}),
                     )?)?;
-                    send(login_frame(&self.auth)?)?;
-                    emit(CodexEvent::Status("正在连接当前 ChatGPT 登录…".into()));
+                    match &self.auth {
+                        Some(auth) => {
+                            send(login_frame(auth)?)?;
+                            emit(CodexEvent::Status("正在连接当前 ChatGPT 登录…".into()));
+                        }
+                        None => {
+                            // The custom provider authenticates from the child's
+                            // environment; there is no login exchange.
+                            self.auth_response = true;
+                            self.auth_completed = true;
+                            self.auth_mode = true;
+                            emit(CodexEvent::Status("正在连接自定义模型渠道…".into()));
+                        }
+                    }
                 }
-                2 if self.initialized => {
+                2 if self.initialized && self.auth.is_some() => {
                     if result.get("type").and_then(Value::as_str) != Some("chatgptAuthTokens") {
                         return Err("分析服务采用了非预期认证模式。".into());
                     }
@@ -389,7 +404,7 @@ impl<'a> Protocol<'a> {
         }
         if self.auth_response && self.auth_completed && self.auth_mode && !self.thread_requested {
             self.thread_requested = true;
-            let mut params = serde_json::json!({"cwd":self.cwd,"approvalPolicy":"never","sandbox":"read-only","modelProvider":"openai",
+            let mut params = serde_json::json!({"cwd":self.cwd,"approvalPolicy":"never","sandbox":"read-only","modelProvider":self.provider_id(),
                 "serviceTier":if self.options.fast_mode{"priority"}else{"default"}});
             let method = if let Some(thread_id) = &self.resume_thread {
                 params["threadId"] = thread_id.clone().into();
@@ -438,7 +453,7 @@ impl<'a> Protocol<'a> {
                 normalized_path(cwd) == normalized_path(&self.cwd.to_string_lossy())
             });
         if !cwd_matches
-            || result.get("modelProvider").and_then(Value::as_str) != Some("openai")
+            || result.get("modelProvider").and_then(Value::as_str) != Some(self.provider_id())
             || result.get("approvalPolicy").and_then(Value::as_str) != Some("never")
             || result.pointer("/sandbox/type").and_then(Value::as_str) != Some("readOnly")
             || result
@@ -472,11 +487,14 @@ impl<'a> Protocol<'a> {
         {
             return Err("服务端没有采用所选快速模式配置。".into());
         }
+        // A resumed thread may report the effort it was created with. Each
+        // turn/start names its own effort, so requests of one duel can differ
+        // (a quick answer after a full guide); only a new thread must match.
         if let Some(effort) = self
             .options
             .reasoning_effort
             .as_deref()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && self.resume_thread.is_none())
         {
             if result.get("reasoningEffort").and_then(Value::as_str) != Some(effort) {
                 return Err("服务端没有采用所选推理强度。".into());
@@ -508,9 +526,35 @@ impl<'a> Protocol<'a> {
                     .windows(secret.len())
                     .any(|window| window == secret)
         };
-        contains(&self.auth.token.0)
-            || contains(&self.auth.account.0)
-            || self.previous_tokens.iter().any(|token| contains(&token.0))
+        self.secrets().iter().any(|(_, secret)| contains(secret))
+            || self
+                .auth
+                .as_ref()
+                .is_some_and(|auth| contains(&auth.account.0))
+    }
+    fn provider_id(&self) -> &'static str {
+        if self.options.custom_provider.is_some() {
+            super::CUSTOM_PROVIDER_ID
+        } else {
+            "openai"
+        }
+    }
+    /// Values that must never reach disk or an error message, labelled by kind.
+    /// The ChatGPT account ID is an identifier and only kept out of messages.
+    fn secrets(&self) -> Vec<(&'static str, &[u8])> {
+        let mut secrets = Vec::new();
+        if let Some(auth) = &self.auth {
+            secrets.push(("访问令牌", auth.token.0.as_slice()));
+        }
+        for token in &self.previous_tokens {
+            secrets.push(("旧访问令牌", token.0.as_slice()));
+        }
+        if let Some(provider) = &self.options.custom_provider {
+            for secret in provider.secrets() {
+                secrets.push(("渠道凭据", secret));
+            }
+        }
+        secrets
     }
     fn contains_credential(&self, value: &Value) -> bool {
         match value {
@@ -588,13 +632,19 @@ impl<'a> Protocol<'a> {
             return send(Frame::value(&serde_json::json!({"id":id,"result":result}))?);
         }
         if method == "account/chatgptAuthTokens/refresh" {
+            let Some(current) = self.auth.as_ref() else {
+                send(Frame::value(
+                    &serde_json::json!({"id":id,"error":{"code":-32601,"message":"This host does not use a ChatGPT login."}}),
+                )?)?;
+                return Err("自定义模型渠道不使用 ChatGPT 登录，已停止本次分析。".into());
+            };
             if !self.previous_tokens.is_empty() {
                 return Err("登录令牌未恢复，请先在官方 Codex 刷新登录。".into());
             }
             if params
                 .get("previousAccountId")
                 .and_then(Value::as_str)
-                .is_some_and(|account| account != self.auth.account())
+                .is_some_and(|account| account != current.account())
             {
                 return Err("登录账户与本次会话不匹配，请重新启动分析。".into());
             }
@@ -603,15 +653,15 @@ impl<'a> Protocol<'a> {
                 .as_ref()
                 .ok_or_else(|| "没有可重读的外部登录来源。".to_owned())?;
             let next = read_auth(source)?;
-            if next.account() != self.auth.account() || next.token.0 == self.auth.token.0 {
+            if next.account() != current.account() || next.token.0 == current.token.0 {
                 send(Frame::value(
                     &serde_json::json!({"id":id,"error":{"code":-32001,"message":"Refresh the existing ChatGPT login in Codex first."}}),
                 )?)?;
                 return Err("ChatGPT 登录需要刷新；请先在官方 Codex 完成登录更新，再重试。".into());
             }
-            let old = std::mem::replace(&mut self.auth, next);
+            let old = self.auth.replace(next).expect("checked above");
             self.previous_tokens.push(old.token);
-            return send(refresh_frame(id, &self.auth)?);
+            return send(refresh_frame(id, self.auth.as_ref().expect("just set"))?);
         }
         if method == "currentTime/read" {
             let seconds = std::time::SystemTime::now()
@@ -699,14 +749,24 @@ fn server_args(options: &CodexOptions, cwd: &Path, home: &Path) -> Result<Vec<Os
             _ => return Err("出现未验证的 CLI 隔离参数。".into()),
         }
     }
+    let provider = match &options.custom_provider {
+        Some(_) => super::CUSTOM_PROVIDER_ID,
+        None => "openai",
+    };
     for setting in [
-        "sandbox_mode=\"read-only\"",
-        "cli_auth_credentials_store=\"ephemeral\"",
-        "model_provider=\"openai\"",
-        "check_for_update_on_startup=false",
+        "sandbox_mode=\"read-only\"".to_owned(),
+        "cli_auth_credentials_store=\"ephemeral\"".to_owned(),
+        format!("model_provider=\"{provider}\""),
+        "check_for_update_on_startup=false".to_owned(),
     ] {
         args.push("-c".into());
         args.push(setting.into());
+    }
+    if let Some(custom) = &options.custom_provider {
+        for setting in custom.config_overrides()? {
+            args.push("-c".into());
+            args.push(setting.into());
+        }
     }
     for (key, path) in [
         ("log_dir", home.join("logs")),
@@ -740,10 +800,12 @@ impl IsolatedHome {
             cleaned: false,
         })
     }
-    fn audit(&self, auth: &ExternalAuth, previous: &[SecretBytes]) -> Result<(), String> {
+    fn audit(&self, secrets: &[(&'static str, &[u8])]) -> Result<(), String> {
         let mut pending = vec![self.path.clone()];
         let mut files = 0usize;
         let mut total = 0usize;
+        // Scan everything before failing, so one report names every file.
+        let mut findings = Vec::new();
         while let Some(directory) = pending.pop() {
             for entry in
                 std::fs::read_dir(&directory).map_err(|_| "无法审计隔离目录。".to_owned())?
@@ -783,14 +845,39 @@ impl IsolatedHome {
                     !needle.is_empty()
                         && bytes.0.windows(needle.len()).any(|window| window == needle)
                 };
-                if entry.file_name() == "auth.json"
-                    || contains(&auth.token.0)
-                    || contains(&auth.account.0)
-                    || previous.iter().any(|secret| contains(&secret.0))
-                {
-                    return Err("检测到非预期凭据落盘，已拒绝结果并清理隔离目录。".into());
+                // Name the file and the kind of secret, never the secret itself.
+                // The account ID is an identifier, not a credential: Codex
+                // 0.167 records it in its state database and session rollout.
+                // It is allowed here because the whole isolated home is
+                // deleted after the run or duel; it is still never shown in
+                // errors (see safe_protocol_error).
+                let found = if entry.file_name() == "auth.json" {
+                    Some("登录文件")
+                } else {
+                    secrets
+                        .iter()
+                        .find(|(_, secret)| contains(secret))
+                        .map(|(kind, _)| *kind)
+                };
+                if let Some(kind) = found {
+                    let name = entry
+                        .path()
+                        .strip_prefix(&self.path)
+                        .map(|relative| relative.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    findings.push(format!(
+                        "{kind}：{}",
+                        name.chars().take(80).collect::<String>()
+                    ));
                 }
             }
+        }
+        if !findings.is_empty() {
+            findings.truncate(6);
+            return Err(format!(
+                "检测到非预期凭据落盘（{}），已拒绝结果并清理隔离目录。",
+                findings.join("；")
+            ));
         }
         Ok(())
     }
@@ -846,8 +933,14 @@ pub(super) fn run_conversation(
         return Err("已取消分析。".into());
     }
     let source = auth_source_path()?;
-    let auth = read_auth(&source)?;
-    let account_hash = format!("{:x}", Sha256::digest(&auth.account.0));
+    let (auth, account_hash) = match &options.custom_provider {
+        Some(provider) => (None, provider.identity()),
+        None => {
+            let auth = read_auth(&source)?;
+            let hash = format!("{:x}", Sha256::digest(&auth.account.0));
+            (Some(auth), hash)
+        }
+    };
     if slot
         .as_ref()
         .is_some_and(|state| state.account_hash != account_hash)
@@ -881,6 +974,9 @@ pub(super) fn run_conversation(
         .collect();
     environment.push(("CODEX_HOME".into(), state.home.path.as_os_str().to_owned()));
     environment.push(("RUST_LOG".into(), "off".into()));
+    if let Some(provider) = &options.custom_provider {
+        environment.extend(provider.environment());
+    }
     environment.sort_by_key(|(key, _)| key.to_string_lossy().to_ascii_uppercase());
     let mut protocol = Protocol::new(prompt, &state.scratch.path, options, auth, Some(source));
     protocol.persistent = true;
@@ -895,7 +991,7 @@ pub(super) fn run_conversation(
         &mut protocol,
         on_event,
     );
-    let audit = state.home.audit(&protocol.auth, &protocol.previous_tokens);
+    let audit = state.home.audit(&protocol.secrets());
     if let Err(error) = audit {
         // Never keep a conversation whose isolated storage failed the credential
         // audit. Cleanup also happens before returning an ordinary cancel error.
@@ -925,7 +1021,10 @@ pub(super) fn run_app_server(
     on_event: &mut impl FnMut(CodexEvent),
 ) -> Result<CodexReply, String> {
     let source = auth_source_path()?;
-    let auth = read_auth(&source)?;
+    let auth = match &options.custom_provider {
+        Some(_) => None,
+        None => Some(read_auth(&source)?),
+    };
     let mut home = IsolatedHome::new(scratch)?;
     let args = server_args(options, scratch, &home.path)?;
     let mut environment: Vec<_> = environment
@@ -935,6 +1034,9 @@ pub(super) fn run_app_server(
         .collect();
     environment.push(("CODEX_HOME".into(), home.path.as_os_str().to_owned()));
     environment.push(("RUST_LOG".into(), "off".into()));
+    if let Some(provider) = &options.custom_provider {
+        environment.extend(provider.environment());
+    }
     environment.sort_by_key(|(key, _)| key.to_string_lossy().to_ascii_uppercase());
     let mut protocol = Protocol::new(prompt, scratch, options, auth, Some(source));
     on_event(CodexEvent::Status("正在建立实时输出连接…".into()));
@@ -949,7 +1051,7 @@ pub(super) fn run_app_server(
         on_event,
     );
     // Audit after child shutdown, including failed/canceled runs, before cleanup.
-    let audit = home.audit(&protocol.auth, &protocol.previous_tokens);
+    let audit = home.audit(&protocol.secrets());
     let cleanup = home.cleanup();
     cleanup?;
     audit?;
@@ -1194,7 +1296,60 @@ fn duplex(
 
 #[cfg(test)]
 mod tests {
+    /// Model for the real (ignored) checks; `MD_COACH_TEST_MODEL` overrides it.
+    /// Custom provider for the real checks: `MD_COACH_TEST_PROVIDER_URL`, with
+    /// optional `MD_COACH_TEST_PROVIDER_KEY` and `MD_COACH_TEST_PROVIDER_HEADERS`
+    /// (a JSON object). Without a URL the checks use the ChatGPT login.
+    fn real_test_provider() -> Option<std::sync::Arc<super::super::CustomProvider>> {
+        let url = std::env::var("MD_COACH_TEST_PROVIDER_URL").ok()?;
+        let headers: BTreeMap<String, String> = std::env::var("MD_COACH_TEST_PROVIDER_HEADERS")
+            .ok()
+            .map(|text| serde_json::from_str(&text).expect("headers JSON object"))
+            .unwrap_or_default();
+        let endpoint = crate::coach::endpoint::Endpoint::new(
+            &url,
+            std::env::var("MD_COACH_TEST_PROVIDER_KEY").ok(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
+        .expect("valid test provider");
+        let provider = super::super::CustomProvider::new(endpoint);
+        Some(std::sync::Arc::new(provider))
+    }
+    fn real_test_model() -> String {
+        std::env::var("MD_COACH_TEST_MODEL").unwrap_or_else(|_| "gpt-6-astra".into())
+    }
     use super::*;
+
+    #[test]
+    #[ignore = "Uses the configured login or test provider for one web search request"]
+    fn real_web_search_and_service_tier() {
+        let executable = std::env::var_os("MD_COACH_TEST_CODEX")
+            .map(PathBuf::from)
+            .expect("explicit Codex path");
+        let options = CodexOptions {
+            executable,
+            model: Some(real_test_model()),
+            reasoning_effort: Some("low".into()),
+            fast_mode: std::env::var_os("MD_COACH_TEST_FAST").is_some(),
+            timeout_seconds: 180,
+            web_search: true,
+            notebook: None,
+            state_snapshot: None,
+            custom_provider: real_test_provider(),
+        };
+        let reply = super::super::run(
+            "请联网搜索游戏王 Master Duel 的开发商是谁，只回答公司名。",
+            &std::env::temp_dir(),
+            &options,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert!(!reply.text.trim().is_empty());
+        assert!(reply.web_search_completed, "no completed web search");
+    }
 
     #[test]
     #[ignore = "Uses existing ChatGPT login for three small synthetic delta/recovery checks"]
@@ -1210,13 +1365,14 @@ mod tests {
             "pending_chain_selection":{"can_decline":true}});
         let mut options = CodexOptions {
             executable,
-            model: Some("gpt-6-astra".into()),
+            model: Some(real_test_model()),
             reasoning_effort: Some("low".into()),
             fast_mode: false,
             timeout_seconds: 90,
             web_search: false,
             notebook: None,
             state_snapshot: None,
+            custom_provider: real_test_provider(),
         };
         let rules="这是合成数据集成测试，不讨论游戏规则。full 时记住完整 current_state 及 revision；delta 时按 JSON Patch 顺序还原 base_revision 的状态，并更新时间。若基准缺失，必须调用 duel_state_read。只返回 JSON：answer_markdown 的值严格为 生命值|逗号分隔手牌名|是否存在pending_chain_selection(yes/no)，memory只有decision:keep。不要输出其他内容。";
         for expected in ["8000|A,B,C|yes", "7000|A,C|no"] {
@@ -1272,8 +1428,9 @@ mod tests {
             value: std::sync::Arc::new(
                 serde_json::json!({"my_hand":[{"name":"PRIVATE_CARD"}],"lp":7000}),
             ),
+            reference: None,
         });
-        let mut p = Protocol::new("", Path::new("scratch"), &options, fake_auth(), None);
+        let mut p = Protocol::new("", Path::new("scratch"), &options, Some(fake_auth()), None);
         p.events.set_thread("thread").unwrap();
         p.events.expect_turn();
         p.events.bind_turn("turn").unwrap();
@@ -1327,7 +1484,7 @@ mod tests {
             std::sync::Arc::new(crate::coach::notebook::Notebook::new("原文保留").unwrap());
         let mut options = options();
         options.notebook = Some(notebook.clone());
-        let mut p = Protocol::new("", Path::new("scratch"), &options, fake_auth(), None);
+        let mut p = Protocol::new("", Path::new("scratch"), &options, Some(fake_auth()), None);
         p.events.set_thread("thread").unwrap();
         p.events.expect_turn();
         p.events.bind_turn("turn").unwrap();
@@ -1401,13 +1558,14 @@ mod tests {
         );
         let mut options = CodexOptions {
             executable,
-            model: Some("gpt-6-astra".into()),
+            model: Some(real_test_model()),
             reasoning_effort: Some("low".into()),
             fast_mode: false,
             timeout_seconds: 90,
             web_search: false,
             notebook: Some(notebook.clone()),
             state_snapshot: None,
+            custom_provider: real_test_provider(),
         };
         let flag = AtomicBool::new(false);
         let prompt = "这是工具集成测试。当前私有笔记有 KEEP_THIS_PARAGRAPH 和 OLD_RULE 两段。只调用 deck_memory_edit 把 OLD_RULE 替换成 NEW_RULE，不调用其他工具。工具成功后只返回 {\"answer_markdown\":\"完成\",\"memory\":{\"decision\":\"update\"}}，不要返回笔记正文。";
@@ -1444,6 +1602,7 @@ mod tests {
     }
     fn options() -> CodexOptions {
         CodexOptions {
+            custom_provider: None,
             executable: "codex.exe".into(),
             model: Some("model".into()),
             reasoning_effort: None,
@@ -1467,7 +1626,13 @@ mod tests {
     #[test]
     fn login_requires_response_completion_and_external_mode() {
         let options = options();
-        let mut p = Protocol::new("prompt", Path::new("scratch"), &options, fake_auth(), None);
+        let mut p = Protocol::new(
+            "prompt",
+            Path::new("scratch"),
+            &options,
+            Some(fake_auth()),
+            None,
+        );
         let mut frames = Vec::new();
         let mut send = |frame: Frame| {
             frames.push(frame);
@@ -1495,7 +1660,7 @@ mod tests {
     #[test]
     fn approvals_are_declined_and_legacy_uses_abort() {
         let options = options();
-        let mut p = Protocol::new("", Path::new("scratch"), &options, fake_auth(), None);
+        let mut p = Protocol::new("", Path::new("scratch"), &options, Some(fake_auth()), None);
         for (method, expected) in [
             (
                 "item/fileChange/requestApproval",
@@ -1550,15 +1715,18 @@ mod tests {
         let mut home = IsolatedHome::new(&scratch.path).unwrap();
         let auth = fake_auth();
         std::fs::write(home.path.join("fake-log"), &auth.token.0).unwrap();
-        assert!(home.audit(&auth, &[]).is_err());
+        assert!(home.audit(&[("访问令牌", &auth.token.0)]).is_err());
         home.cleanup().unwrap();
         assert!(!home.path.exists());
     }
     #[test]
     fn exact_short_token_and_account_are_never_returned_in_rpc_errors() {
         let options = options();
-        let p = Protocol::new("", Path::new("scratch"), &options, fake_auth(), None);
-        for secret in [p.auth.token(), p.auth.account()] {
+        let p = Protocol::new("", Path::new("scratch"), &options, Some(fake_auth()), None);
+        for secret in [
+            p.auth.as_ref().unwrap().token(),
+            p.auth.as_ref().unwrap().account(),
+        ] {
             let error = p.safe_protocol_error(
                 &serde_json::json!({"error":{"message":format!("upstream detail {secret}")}}),
             );
@@ -1571,19 +1739,43 @@ mod tests {
         assert!(!error.contains("synthetic-account"));
     }
     #[test]
-    fn account_identifier_artifacts_are_also_rejected_and_cleaned() {
+    fn account_identifier_artifacts_are_allowed_but_tokens_and_auth_files_are_not() {
         let scratch = ScratchDir::new(&std::env::temp_dir()).unwrap();
         let mut home = IsolatedHome::new(&scratch.path).unwrap();
         let auth = fake_auth();
-        std::fs::write(home.path.join("fake-sqlite"), &auth.account.0).unwrap();
-        assert!(home.audit(&auth, &[]).is_err());
+        std::fs::create_dir_all(home.path.join("sessions")).unwrap();
+        std::fs::write(home.path.join("state_5.sqlite-wal"), &auth.account.0).unwrap();
+        std::fs::write(
+            home.path.join("sessions").join("rollout.jsonl"),
+            &auth.account.0,
+        )
+        .unwrap();
+        assert!(home.audit(&[("访问令牌", &auth.token.0)]).is_ok());
+        let old = SecretBytes(b"synthetic-old-token".to_vec());
+        std::fs::write(home.path.join("sessions").join("old.log"), &old.0).unwrap();
+        let error = home
+            .audit(&[("访问令牌", &auth.token.0), ("旧访问令牌", &old.0)])
+            .unwrap_err();
+        assert!(error.contains("旧访问令牌") && !error.contains("synthetic"));
+        std::fs::remove_file(home.path.join("sessions").join("old.log")).unwrap();
+        std::fs::write(home.path.join("auth.json"), b"{}").unwrap();
+        assert!(home
+            .audit(&[("访问令牌", &auth.token.0)])
+            .unwrap_err()
+            .contains("登录文件"));
         home.cleanup().unwrap();
         assert!(!home.path.exists());
     }
     #[test]
     fn thread_policy_rejects_wrong_provider_or_workspace() {
         let options = options();
-        let mut p = Protocol::new("", Path::new(r"C:\scratch"), &options, fake_auth(), None);
+        let mut p = Protocol::new(
+            "",
+            Path::new(r"C:\scratch"),
+            &options,
+            Some(fake_auth()),
+            None,
+        );
         let mut response = serde_json::json!({"thread":{"id":"thread"},"model":"model","modelProvider":"other","cwd":"C:\\scratch","approvalPolicy":"never","sandbox":{"type":"readOnly"},"serviceTier":"default"});
         assert!(p.accept_thread(&response).is_err());
         response["modelProvider"] = "openai".into();
@@ -1593,6 +1785,121 @@ mod tests {
         assert!(p.accept_thread(&response).is_ok());
     }
 
+    fn custom_options() -> CodexOptions {
+        let mut options = options();
+        options.custom_provider = Some(std::sync::Arc::new(super::super::CustomProvider::new(
+            crate::coach::endpoint::Endpoint::new(
+                "https://gateway.example/v1/",
+                Some("synthetic-gateway-key".into()),
+                [("X-Gw-Key", "synthetic-header-secret")],
+            )
+            .unwrap(),
+        )));
+        options
+    }
+
+    #[test]
+    fn custom_provider_is_configured_without_secrets_on_the_command_line() {
+        let custom = custom_options();
+        let args = server_args(&custom, Path::new(r"C:\scratch"), Path::new(r"C:\home")).unwrap();
+        let text: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let joined = text.join("\n");
+        assert!(!joined.contains("synthetic-gateway-key"));
+        assert!(!joined.contains("synthetic-header-secret"));
+        assert!(text.contains(&"model_provider=\"md_coach_gateway\"".to_owned()));
+        assert!(!text.contains(&"model_provider=\"openai\"".to_owned()));
+        for expected in [
+            "model_providers.md_coach_gateway.base_url=\"https://gateway.example/v1\"",
+            "model_providers.md_coach_gateway.wire_api=\"responses\"",
+            "model_providers.md_coach_gateway.requires_openai_auth=false",
+            "model_providers.md_coach_gateway.env_key=\"MD_COACH_PROVIDER_KEY\"",
+            "model_providers.md_coach_gateway.env_http_headers={ \"X-Gw-Key\" = \"MD_COACH_PROVIDER_HEADER_0\" }",
+        ] {
+            assert!(text.contains(&expected.to_owned()), "{expected}");
+        }
+        let provider = custom.custom_provider.as_ref().unwrap();
+        let environment = provider.environment();
+        assert_eq!(environment.len(), 2);
+        assert_eq!(environment[0].0, "MD_COACH_PROVIDER_KEY");
+        assert_eq!(
+            environment[1],
+            (
+                "MD_COACH_PROVIDER_HEADER_0".into(),
+                "synthetic-header-secret".into()
+            )
+        );
+        assert!(!format!("{provider:?}").contains("synthetic"));
+        // The ChatGPT path still names the official service.
+        let official =
+            server_args(&options(), Path::new(r"C:\scratch"), Path::new(r"C:\home")).unwrap();
+        assert!(official
+            .iter()
+            .any(|arg| arg == "model_provider=\"openai\""));
+        assert!(!official
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("model_providers.")));
+    }
+
+    #[test]
+    fn custom_provider_skips_the_login_and_requires_its_own_service() {
+        let options = custom_options();
+        let mut p = Protocol::new("question", Path::new(r"C:\scratch"), &options, None, None);
+        let mut frames = Vec::new();
+        p.message(
+            &serde_json::json!({"id":1,"result":{"userAgent":"codex"}}),
+            &mut |frame| {
+                frames.push(frame);
+                Ok(())
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let sent: Vec<Value> = frames
+            .iter()
+            .map(|frame| serde_json::from_slice(&frame.0 .0).unwrap())
+            .collect();
+        assert_eq!(sent[0]["method"], "initialized");
+        assert!(sent
+            .iter()
+            .all(|frame| frame["method"] != "account/login/start"));
+        let start = sent
+            .iter()
+            .find(|frame| frame["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(start["params"]["modelProvider"], "md_coach_gateway");
+        // Account notifications do not apply without a ChatGPT login.
+        p.message(
+            &serde_json::json!({"method":"account/updated","params":{"authMode":"apikey"}}),
+            &mut |_| Ok(()),
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut response = serde_json::json!({"thread":{"id":"t"},"model":"model","modelProvider":"openai","cwd":"C:\\scratch","approvalPolicy":"never","sandbox":{"type":"readOnly"},"serviceTier":"default"});
+        assert!(p.accept_thread(&response).is_err());
+        response["modelProvider"] = "md_coach_gateway".into();
+        assert!(p.accept_thread(&response).is_ok());
+        for secret in ["synthetic-gateway-key", "synthetic-header-secret"] {
+            let error = p.safe_protocol_error(
+                &serde_json::json!({"error":{"message":format!("upstream echoed {secret}")}}),
+            );
+            assert!(!error.contains(secret));
+        }
+        let kinds: Vec<_> = p.secrets().iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, ["渠道凭据", "渠道凭据"]);
+        // A ChatGPT refresh request cannot be served without that login.
+        assert!(p
+            .server_request(
+                "account/chatgptAuthTokens/refresh",
+                &Value::from(9),
+                &serde_json::json!({}),
+                &mut |_| Ok(()),
+            )
+            .is_err());
+    }
+
     #[test]
     fn followup_resumes_only_the_owned_thread_without_echoing_all_turns() {
         let options = options();
@@ -1600,7 +1907,7 @@ mod tests {
             "followup",
             Path::new(r"C:\scratch"),
             &options,
-            fake_auth(),
+            Some(fake_auth()),
             None,
         );
         p.persistent = true;
@@ -1642,7 +1949,7 @@ mod tests {
             "first question",
             Path::new(r"C:\scratch"),
             &options,
-            fake_auth(),
+            Some(fake_auth()),
             None,
         );
         p.persistent = true;
@@ -1697,13 +2004,14 @@ mod tests {
             .expect("explicit Codex path");
         let options = CodexOptions {
             executable,
-            model: Some("gpt-6-astra".into()),
+            model: Some(real_test_model()),
             reasoning_effort: Some("low".into()),
             fast_mode: false,
             timeout_seconds: 90,
             web_search: false,
             notebook: None,
             state_snapshot: None,
+            custom_provider: real_test_provider(),
         };
         let context = Conversation::default();
         let nonce = format!(
