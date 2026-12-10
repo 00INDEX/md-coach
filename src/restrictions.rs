@@ -7,7 +7,7 @@ use crate::memory::{ReadMemory, ReadSet};
 use crate::{AppliedEffectHint, Error, RestrictionState, Result};
 use std::collections::BTreeSet;
 
-const ENGINE_CLASS_RVA: u64 = 0x3AB_CF30;
+const ENGINE_CLASS_RVA: u64 = crate::profile::ENGINE_CLASS;
 const MAX_EFFECT_HINTS: u32 = 512;
 const KNOWN_DISPLAY_BITS: u32 = 0x7F7F;
 
@@ -58,7 +58,7 @@ fn read_own_cache_hints<M: ReadMemory>(
     let statics = reads.pointer(at(class, 0xB8)?)?;
     let engine = reads.pointer(at(statics, 0x08)?)?;
 
-    // Engine.get_IsOnline, token 0x0600A7EE, GameAssembly RVA 0x10443F0,
+    // Engine.get_IsOnline, token 0x0600AC62, GameAssembly RVA 0x111C1B0,
     // returns byte [engine + 0xC9]. Do not fall back to a remote/PVP cache.
     // Requiring zero is conservative; it still does not prove freshness.
     if reads.u8(at(engine, 0xC9)?)? != 0 {

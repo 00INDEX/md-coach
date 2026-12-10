@@ -1,5 +1,9 @@
 use crate::memory::{ReadMemory, ReadSet};
 use crate::model::*;
+use crate::profile::{
+    DUEL_CARD_COUNT, DUEL_CARD_TABLE, DUEL_CLIENT_CLASS, DUEL_Q, DUEL_STATE, ENGINE_CLASS,
+    PVP_INFO_POS,
+};
 use crate::{Error, Result, VerifiedProfile};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,11 +76,11 @@ impl<M: ReadMemory> DuelReader<M> {
     pub fn card_aliases(&self) -> Result<BTreeMap<u16, u16>> {
         let mut reads = ReadSet::new(&self.memory);
         self.profile.check(&mut reads)?;
-        let amount = count(&mut reads, self.profile.duel + 0x11F9B4C, 10000)?;
+        let amount = count(&mut reads, self.profile.duel + DUEL_CARD_COUNT, 10000)?;
         if amount == 0 {
             return Err(Error::InvalidData("card definitions are not loaded"));
         }
-        let table = reads.pointer(self.profile.duel + 0x11F9BC8)?;
+        let table = reads.pointer(self.profile.duel + DUEL_CARD_TABLE)?;
         let rows = reads.bytes(table, amount as usize * 6)?;
         let mut aliases = BTreeMap::new();
         for row in rows.chunks_exact(6) {
@@ -151,7 +155,7 @@ impl<M: ReadMemory> DuelReader<M> {
     }
 
     fn roots(&self, reads: &mut ReadSet<M>) -> Result<Roots> {
-        let class = optional_pointer(reads, self.profile.assembly + 0x3AB0B40)?;
+        let class = optional_pointer(reads, self.profile.assembly + DUEL_CLIENT_CLASS)?;
         if class == 0 {
             return Err(Error::NotInDuel { client_step: None });
         }
@@ -170,9 +174,9 @@ impl<M: ReadMemory> DuelReader<M> {
                 client_step: Some(step),
             });
         }
-        let q = reads.pointer(self.profile.duel + 0x11F9C48)?;
-        let state = reads.pointer(self.profile.duel + 0x11F9C50)?;
-        let engine_class = reads.pointer(self.profile.assembly + 0x3ABCF30)?;
+        let q = reads.pointer(self.profile.duel + DUEL_Q)?;
+        let state = reads.pointer(self.profile.duel + DUEL_STATE)?;
+        let engine_class = reads.pointer(self.profile.assembly + ENGINE_CLASS)?;
         let engine_statics = reads.pointer(engine_class + 0xB8)?;
         let engine = reads.pointer(engine_statics + 8)?;
         // Online/PVP uses a distinct managed backend and must not read a stale native state.
@@ -394,9 +398,9 @@ impl Resolver {
         let mut cid = base_cid as u32;
         if variant != 0 {
             if self.mappings.is_none() {
-                let amount = count(r, self.duel + 0x11F9B4C, 10000)?;
+                let amount = count(r, self.duel + DUEL_CARD_COUNT, 10000)?;
                 let table = if amount > 0 {
-                    r.pointer(self.duel + 0x11F9BC8)?
+                    r.pointer(self.duel + DUEL_CARD_TABLE)?
                 } else {
                     0
                 };

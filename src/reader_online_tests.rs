@@ -28,7 +28,7 @@ fn online_fixture(local: u8) -> MockMemory {
     m.u32(INFO + 0x1C, 0);
     m.u32(INFO + 0x20, 0);
     m.u8(INFO + 0x24, local ^ 1);
-    m.pointer(INFO + 0x50, POS);
+    m.pointer(INFO + crate::profile::PVP_INFO_POS, POS);
     m.pointer(POS + 0x18, 38);
     m.pointer(POS + 0x10, BOUNDS);
     for (off, value) in [(0, 2), (8, 0), (16, 19), (24, 0)] {

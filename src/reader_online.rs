@@ -20,7 +20,7 @@ pub(super) fn roots<M: ReadMemory>(
     r: &mut ReadSet<M>,
     profile: &VerifiedProfile,
 ) -> Result<Option<OnlineRoots>> {
-    let class = optional_pointer(r, profile.assembly + 0x3ABCF30)?;
+    let class = optional_pointer(r, profile.assembly + ENGINE_CLASS)?;
     if class == 0 {
         return Ok(None);
     }
@@ -37,7 +37,7 @@ pub(super) fn roots<M: ReadMemory>(
         1 => {}
         _ => return Err(Error::UnsupportedMode),
     }
-    let class = r.pointer(profile.assembly + 0x3AB0B40)?;
+    let class = r.pointer(profile.assembly + DUEL_CLIENT_CLASS)?;
     let statics = r.pointer(class + 0xB8)?;
     let client = optional_pointer(r, statics)?;
     if client == 0 {
@@ -68,7 +68,7 @@ pub(super) fn roots<M: ReadMemory>(
     // Q is used ONLY for the retained configuration, never for live state.
     // Q.myself is offline-only; CachedParam is authoritative online even when
     // its participant differs from the native engine's retained player number.
-    let q = r.pointer(profile.duel + 0x11F9C48)?;
+    let q = r.pointer(profile.duel + DUEL_Q)?;
     Ok(Some(OnlineRoots {
         q,
         local: local as u8,
@@ -161,7 +161,7 @@ struct Cards {
 
 impl Cards {
     fn load<M: ReadMemory>(r: &mut ReadSet<M>, roots: &OnlineRoots) -> Result<Self> {
-        let array = r.pointer(roots.info + 0x50)?;
+        let array = r.pointer(roots.info + PVP_INFO_POS)?;
         if array_len(r, array, 38)? != 38 {
             return Err(Error::UnsupportedMode);
         }

@@ -2,9 +2,24 @@ use crate::memory::{Module, ReadMemory, ReadSet};
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 
-pub const DUEL_SHA256: &str = "97bd4d136e39b0872e4a8a9171632f1f0bd9bb04d69af08e836c56e684d43c44";
+pub const DUEL_SHA256: &str = "3699498f96d0a6ccbdfe3c2c8d423936132d4c997a7ca325f6d3a759f3b7f997";
 pub const ASSEMBLY_SHA256: &str =
-    "ca24a284a86dc394f6b0cbeaad455d29e5f6b95fc8db8fc42812b29de3c7620c";
+    "9248d99205f6a35a53b53076d53e06fa4c353e07052fd41277cab18f370740f6";
+
+// Addresses that move with each game build (Steam build 26285703, files of
+// 2026-10-29). Everything else the reader uses is a structure offset that the
+// verified code ranges below pin to this build.
+/// duel.dll: number of card alias rows, and the table of 6-byte rows.
+pub(crate) const DUEL_CARD_COUNT: u64 = 0x1253B4C;
+pub(crate) const DUEL_CARD_TABLE: u64 = 0x1253BC8;
+/// duel.dll: the duel configuration ("Q": result, finish, decks) and state.
+pub(crate) const DUEL_Q: u64 = 0x1253C48;
+pub(crate) const DUEL_STATE: u64 = 0x1253C50;
+/// GameAssembly.dll: Il2CppClass pointers of DuelClient and Engine.
+pub(crate) const DUEL_CLIENT_CLASS: u64 = 0x3D41B68;
+pub(crate) const ENGINE_CLASS: u64 = 0x3CAB758;
+/// PvpDuelInfo.Pos (zone array); a field added before it in this build.
+pub(crate) const PVP_INFO_POS: u64 = 0x58;
 
 type ModuleSpecification = (&'static str, &'static str, &'static [(u64, usize)]);
 
@@ -25,58 +40,56 @@ impl VerifiedProfile {
                 "duel.dll",
                 DUEL_SHA256,
                 &[
-                    (0xEA9BC0, 32),
-                    (0xEA9CB0, 256),
-                    (0x59A300, 512),
-                    (0x599D00, 768),
-                    (0xEA9D90, 112),
-                    (0xEA9700, 128),
+                    (0xEED350, 0x8E), // Q+0x330/0x334 result/finish; state+0x3C08..0x3C24 turn, phase, steps
+                    (0xEED410, 0x1F), // player block stride 0xDDC (LP)
+                    (0xEED110, 0x81), // card alias count, table and 6-byte rows
+                    (0xEED430, 0x61), // state+0x1BEC unique-id table
+                    (0x5B5AB0, 0x3E), // zone slot stride 0x1C, card count +0x5C
+                    (0x5B54B0, 0x3D), // zone unique id +0x5E
+                    (0x5B5600, 0x39), // zone face +0x63
+                    (0xEECD50, 0xCF), // Q deck lists: player stride 0xC0, +0x2C/+0x34/+0x38/+0xCE
+                    (0x2BF10, 0x1B0), // hand/graveyard/banished lists +0x1E6/+0x7FE/+0xA56
                 ],
             ),
             (
                 "GameAssembly.dll",
                 ASSEMBLY_SHA256,
                 &[
-                    (0x1041DC0, 32),
-                    (0x100DF33, 32),
-                    (0x4F9829, 32),
-                    (0x4F985C, 32),
-                    (0xFD9C90, 16),
-                    (0xFD9C00, 16),
-                    (0xFCDF91, 48),
-                    (0xFD5324, 32),
-                    (0x697580, 8),   // DuelClient.effectWorker
-                    (0x44A530, 8),   // DuelClient.duelHUD
-                    (0x445F50, 8),   // DuelHUD.cardSelectionList
-                    (0x498A60, 4),   // RunEffectWorker.currentViewType
-                    (0x5A1BC0, 8),   // RunEffectWorker.inputting
-                    (0x506A60, 8),   // Selector.isActivated
-                    (0x10816E0, 8),  // CardSelectionList.isCancelable
-                    (0x10816F0, 40), // CardSelectionList closing/opening flags
-                    (0x474BB0, 21),  // ListCard.CardId
-                    (0x1055030, 80), // CardStatus getters
-                    (0x23C5A10, 28), // BitVector32 value extraction
-                    (0x107CB8C, 6),  // selection list type
-                    (0x107D451, 17), // active display-list replacement
-                    (0x10443F0, 16), // Engine.IsOnline
-                    (0x10478F0, 19), // CachedParam.Myself
-                    (0x1024C82, 34), // per-duel PvpWork allocation / finished flag
-                    (0x101EA07, 16), // online turn number
-                    (0x101CD37, 16), // online phase
-                    (0x10214F7, 17), // online turn player
-                    (0x101D99C, 28), // online life points
-                    (0x101C738, 59), // online zone counts and array dimensions
-                    (0x101E14F, 14), // online Xyz material count
-                    (0x101E8DF, 14), // online field top-card index
-                    (0x1043621, 46), // position to UID dictionary
-                    (0x104368D, 49), // UID to record index dictionary
-                    (0x1043881, 19), // record array lookup
-                    (0x1ABDEEB, 29), // uint -> ushort dictionary layout
-                    (0x1AAE28B, 25), // ushort -> ushort dictionary layout
-                    (0x101C5ED, 25), // online CardProp ID
-                    (0x101C2ED, 20), // online face visibility
-                    (0x10582CC, 27), // InitEngine sets retained own deck configuration
-                    (0x103352C, 61), // SysSetDeck forwards configured lists
+                    (0x10B3C9A, 29),   // DuelClient class -> statics[0] instance -> m_Step +0x1C4
+                    (0x10B9930, 8),    // DuelClient.get_step
+                    (0x10B98A0, 9),    // DuelClient.get_IsEngineInitialized +0x1F8
+                    (0x111C1B0, 0x7B), // Engine.get_IsOnline: class, statics+8, isOnlineMode +0xC9
+                    (0x7324D0, 8),     // DuelClient.effectWorker
+                    (0x4870C0, 8),     // DuelClient.duelHUD
+                    (0x4C9F10, 8),     // DuelHUD.cardSelectionList
+                    (0x51C030, 4),     // RunEffectWorker.currentViewType
+                    (0x628570, 8),     // RunEffectWorker.inputting
+                    (0x5A6650, 8),     // Selector.isActivated
+                    (0x4B3C90, 8),     // CardSelectionList.isCancelable
+                    (0x4B3CA0, 0x38),  // CardSelectionList closing/open/opening flags
+                    (0x4F8810, 21),    // ListCard.CardId
+                    (0x466EF0, 0x50),  // CardStatus getters
+                    (0x2537980, 28),   // BitVector32 section value extraction
+                    (0x4AF06C, 6),     // selection list type
+                    (0x4AF932, 17),    // active display-list replacement
+                    (0x466B70, 19),    // CachedParam.Myself
+                    (0x10FC7A2, 34),   // per-duel PvpWork allocation / finished flag
+                    (0x10F63E7, 16),   // online turn number
+                    (0x10F4717, 16),   // online phase
+                    (0x10F9017, 17),   // online turn player
+                    (0x10F537C, 31),   // online life points
+                    (0x10F4118, 59),   // online zone array (Pos +0x58) and dimensions
+                    (0x10F5B2F, 14),   // online Xyz material count
+                    (0x10F62BF, 14),   // online field top-card index
+                    (0x111B3E1, 47),   // position to UID dictionary
+                    (0x111B44D, 49),   // UID to record index dictionary
+                    (0x1C2B08B, 29),   // uint -> ushort dictionary layout
+                    (0x1C18FBB, 25),   // ushort -> ushort dictionary layout
+                    (0x111B641, 19),   // record array lookup
+                    (0x10F3FCD, 26),   // online CardProp ID
+                    (0x10F3CCD, 20),   // online face visibility
+                    (0x46A0AB, 27),    // InitEngine sets retained own deck configuration
+                    (0x110B16C, 61),   // SysSetDeck forwards configured lists
                 ],
             ),
         ];

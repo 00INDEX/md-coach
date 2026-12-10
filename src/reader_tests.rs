@@ -177,8 +177,8 @@ fn changed_candidate_identity_is_rejected_instead_of_sent_as_a_stale_choice() {
 fn card_definition_aliases_do_not_read_any_duel_zones() {
     let memory = MockMemory::default();
     let table = 0x6000_0000;
-    memory.u32(DUEL + 0x11F9B4C, 2);
-    memory.pointer(DUEL + 0x11F9BC8, table);
+    memory.u32(DUEL + crate::profile::DUEL_CARD_COUNT, 2);
+    memory.pointer(DUEL + crate::profile::DUEL_CARD_TABLE, table);
     let bytes: Vec<u8> = [20570i16, 17767, 1, 20568, 16493, 1]
         .into_iter()
         .flat_map(i16::to_le_bytes)
@@ -195,8 +195,8 @@ fn card_definition_aliases_do_not_read_any_duel_zones() {
 fn conflicting_or_unloaded_alias_tables_are_not_published() {
     let memory = MockMemory::default();
     let table = 0x6000_0000;
-    memory.u32(DUEL + 0x11F9B4C, 2);
-    memory.pointer(DUEL + 0x11F9BC8, table);
+    memory.u32(DUEL + crate::profile::DUEL_CARD_COUNT, 2);
+    memory.pointer(DUEL + crate::profile::DUEL_CARD_TABLE, table);
     let bytes: Vec<u8> = [20570i16, 17767, 1, 20570, 16493, 1]
         .into_iter()
         .flat_map(i16::to_le_bytes)
@@ -207,7 +207,7 @@ fn conflicting_or_unloaded_alias_tables_are_not_published() {
         reader.card_aliases(),
         Err(Error::InvalidData("ambiguous card alias"))
     ));
-    reader.memory.u32(DUEL + 0x11F9B4C, 0);
+    reader.memory.u32(DUEL + crate::profile::DUEL_CARD_COUNT, 0);
     assert!(matches!(
         reader.card_aliases(),
         Err(Error::InvalidData("card definitions are not loaded"))
@@ -367,7 +367,7 @@ fn player_base(player: u8) -> u64 {
 fn fixture(local: u8) -> MockMemory {
     let memory = MockMemory::default();
     memory.pointer(CLIENT + 0xD8, 0);
-    memory.pointer(GA + 0x3AB0B40, CLIENT_CLASS);
+    memory.pointer(GA + crate::profile::DUEL_CLIENT_CLASS, CLIENT_CLASS);
     memory.pointer(CLIENT_CLASS + 0xB8, CLIENT_STATICS);
     memory.pointer(CLIENT_STATICS, CLIENT);
     memory.i32(CLIENT + 0x1C4, 16);
@@ -375,13 +375,13 @@ fn fixture(local: u8) -> MockMemory {
 
     // Satisfy the independently verified offline engine gate. Cache readiness
     // remains false so restriction hints stay explicitly Unknown/unavailable.
-    memory.pointer(GA + 0x3ABCF30, ENGINE_CLASS);
+    memory.pointer(GA + crate::profile::ENGINE_CLASS, ENGINE_CLASS);
     memory.u32(ENGINE_CLASS + 0xE4, 0);
     memory.pointer(ENGINE_CLASS + 0xB8, ENGINE_STATICS);
     memory.pointer(ENGINE_STATICS + 8, ENGINE);
     memory.u8(ENGINE + 0xC9, 0);
-    memory.pointer(DUEL + 0x11F9C48, Q);
-    memory.pointer(DUEL + 0x11F9C50, STATE);
+    memory.pointer(DUEL + crate::profile::DUEL_Q, Q);
+    memory.pointer(DUEL + crate::profile::DUEL_STATE, STATE);
     memory.u16(Q, LP_KEY);
     memory.u32(Q + 4, u32::from(local));
     memory.u32(Q + 8 + u64::from(local) * 4, 0);
@@ -623,13 +623,17 @@ fn a_retry_returns_only_the_new_consistent_snapshot() {
 
 #[test]
 fn null_client_chain_and_preparation_states_do_not_consume_native_state() {
-    for null_at in [GA + 0x3AB0B40, CLIENT_CLASS + 0xB8, CLIENT_STATICS] {
+    for null_at in [
+        GA + crate::profile::DUEL_CLIENT_CLASS,
+        CLIENT_CLASS + 0xB8,
+        CLIENT_STATICS,
+    ] {
         let memory = fixture(0);
         memory.pointer(null_at, 0);
         let reader = memory.reader();
         let error = reader.snapshot().unwrap_err();
         assert!(matches!(error, Error::NotInDuel { .. }));
-        assert!(!reader.memory.accessed(DUEL + 0x11F9C48, 16));
+        assert!(!reader.memory.accessed(DUEL + crate::profile::DUEL_Q, 16));
         assert_error_redacted(&error);
     }
     for (step, initialized) in [(0, 0), (15, 1), (16, 0), (20, 1)] {
@@ -638,7 +642,7 @@ fn null_client_chain_and_preparation_states_do_not_consume_native_state() {
         memory.u8(CLIENT + 0x1F8, initialized);
         let reader = memory.reader();
         assert!(matches!(reader.snapshot(), Err(Error::NotInDuel { .. })));
-        assert!(!reader.memory.accessed(DUEL + 0x11F9C48, 16));
+        assert!(!reader.memory.accessed(DUEL + crate::profile::DUEL_Q, 16));
     }
 }
 
@@ -822,8 +826,8 @@ fn current_own_extra_preserves_instances_and_variants_without_opponent_identity_
         memory.extra_card(local, 2, first_uid + 4, 17066);
         memory.u16(STATE + u64::from(first_uid + 2) * 8 + 0x1BF0, 1);
         let table = 0x6000_0000;
-        memory.u32(DUEL + 0x11F9B4C, 1);
-        memory.pointer(DUEL + 0x11F9BC8, table);
+        memory.u32(DUEL + crate::profile::DUEL_CARD_COUNT, 1);
+        memory.pointer(DUEL + crate::profile::DUEL_CARD_TABLE, table);
         memory.put(
             table,
             &[20570i16, 17767, 1]
@@ -934,4 +938,37 @@ fn legacy_snapshot_json_without_current_extra_still_deserializes() {
     let legacy: DuelSnapshot = serde_json::from_value(value).unwrap();
     assert!(legacy.my_extra_deck.is_empty());
     assert_eq!(legacy.myself.remaining.extra, 15);
+}
+
+/// Attach to the running game (`MD_COACH_TEST_PID`), verify the pinned build
+/// and read a few values. Use after adapting the profile to a new game build.
+#[cfg(windows)]
+#[test]
+#[ignore = "reads a running Master Duel process given by MD_COACH_TEST_PID"]
+fn live_attach_verifies_the_running_build() {
+    let pid: u32 = std::env::var("MD_COACH_TEST_PID")
+        .expect("MD_COACH_TEST_PID")
+        .parse()
+        .expect("numeric pid");
+    let reader = crate::DuelReader::attach(pid).expect("attach and verify the pinned build");
+    let aliases = reader.card_aliases().expect("card alias table");
+    println!("card aliases: {}", aliases.len());
+    assert!(
+        !aliases.is_empty(),
+        "the alias table at DUEL_CARD_COUNT is empty"
+    );
+    match reader.presence() {
+        Ok(presence) => println!("presence: {presence:?}"),
+        Err(error) => println!("presence: {error}"),
+    }
+    if let Ok(snapshot) = reader.snapshot() {
+        println!(
+            "snapshot: turn {} phase {:?} my LP {} rival LP {} hand {}",
+            snapshot.turn_number,
+            snapshot.phase,
+            snapshot.myself.life_points,
+            snapshot.opponent.life_points,
+            snapshot.my_hand.len()
+        );
+    }
 }
