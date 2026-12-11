@@ -26,6 +26,11 @@ const CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
 };
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// The whole event stream, including hidden reasoning deltas: each token
+/// arrives in its own JSON envelope of a few hundred bytes, so a long
+/// thinking phase is many times larger than the answer it leads to. The
+/// answer text itself stays bounded by `MAX_RESPONSE_BYTES`.
+const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Which OpenAI endpoint a service speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -361,7 +366,7 @@ impl AgentConversation for OpenAiConversation {
                             return Ok(());
                         }
                         total += read;
-                        if read > MAX_LINE_BYTES || total > MAX_RESPONSE_BYTES {
+                        if read > MAX_LINE_BYTES || total > MAX_STREAM_BYTES {
                             return Err(AgentError::new(
                                 AgentErrorKind::Output,
                                 "模型服务输出超过大小限制。",
@@ -706,6 +711,28 @@ mod tests {
         }
         body.push_str("data: [DONE]\n\n");
         http("200 OK", "text/event-stream", &body)
+    }
+
+    #[test]
+    fn long_hidden_reasoning_does_not_count_against_the_answer_limit() {
+        // A thinking model streams each reasoning token in its own envelope;
+        // 3 MiB of those once tripped the 2 MiB answer limit.
+        let mut body = String::new();
+        let thought = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"reasoning_content":"想".repeat(300)}}]})
+        );
+        while body.len() < 3 * 1024 * 1024 {
+            body.push_str(&thought);
+        }
+        body.push_str(&format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"【发动】[[card:灰流丽]]"}}]})
+        ));
+        let (url, _server) = serve(vec![http("200 OK", "text/event-stream", &body)]);
+        let (reply, _) = ask(&url, ConversationScope::Duel, Some("qwen"));
+        let envelope: Value = serde_json::from_str(&reply.unwrap().text).unwrap();
+        assert_eq!(envelope["answer_markdown"], "【发动】[[card:灰流丽]]");
     }
 
     fn ask(
